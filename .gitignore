@@ -1,0 +1,6 @@
+# Secrets and local state
+.env
+# Saved public files: never commit (source licences vary; see README)
+data/
+__pycache__/
+*.pyc

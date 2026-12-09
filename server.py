@@ -1,0 +1,468 @@
+"""Read-only MCP server over the scratch Postgres schema `explore`.
+
+Fixed, parameterised queries only. There is no free-SQL tool, no write path and no network access
+beyond the database. Every answer carries the saved file it came from, with its short hash.
+Values are returned exactly as stored; only the ranking, ratio and indicator tools compute, in code.
+"""
+from __future__ import annotations
+
+import os
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
+
+import psycopg
+import calc
+from mcp.server.fastmcp import FastMCP
+from psycopg.rows import dict_row
+
+CAVEAT = ("Saved public files for exploration. Raw prices, not adjusted. Source terms were not read "
+          "at the source. Not a recommendation and not performance.")
+
+mcp = FastMCP(
+    "local-data",
+    instructions=("Read-only answers from public files saved on this machine: NSE daily price files, "
+                  "NSE listings and indices, US listings, SEC filings and facts, a few Yahoo bars, Indian mutual fund NAVs and NSE futures and options. "
+                  "Each answer names its source file. If a date or company is not saved, the tool says "
+                  "what is saved. Never fill a gap from memory."),
+)
+
+
+def _conn() -> psycopg.Connection[dict[str, Any]]:
+    """Open a read-only connection as `mm_reader`; the password comes from the environment."""
+    return psycopg.connect(
+        host=os.environ.get("PGHOST", "mm-postgres"), dbname=os.environ.get("PGDATABASE", "mm_local"),
+        user="mm_reader", password=os.environ["MM_PG_READER_PASSWORD"], autocommit=True,
+        row_factory=dict_row)
+
+
+def _plain(value: Any) -> Any:
+    """Make a stored value JSON-safe without changing it: exact decimals stay text."""
+    if isinstance(value, (Decimal, date, datetime)):
+        return value.isoformat() if isinstance(value, (date, datetime)) else format(value, "f")
+    return value
+
+
+def _answer(sql_text: str, params: tuple[Any, ...], hint: str = "") -> dict[str, Any]:
+    """Run one parameterised query and attach the provenance of every file it touched."""
+    with _conn() as c:
+        rows = c.execute(sql_text, params).fetchall()
+        files = sorted({r["file"] for r in rows if "file" in r})
+        src = c.execute("SELECT file, sha256_16, fetched_at, http, url FROM explore.source_file "
+                        "WHERE file = ANY(%s) ORDER BY file", (files,)).fetchall() if files else []
+    out: dict[str, Any] = {
+        "count": len(rows),
+        "rows": [{k: _plain(v) for k, v in r.items() if k != "file"} | {"file": r["file"]}
+                 if "file" in r else {k: _plain(v) for k, v in r.items()} for r in rows],
+        "sources": {s["file"]: {k: _plain(v) for k, v in s.items() if k != "file"} for s in src},
+        "caveat": CAVEAT,
+    }
+    if hint and not rows:
+        out["hint"] = hint
+    return out
+
+
+def _saved_dates(table: str, column: str) -> str:
+    with _conn() as c:
+        rows = c.execute(f"SELECT DISTINCT {column} AS d FROM explore.{table} ORDER BY 1").fetchall()  # noqa: S608
+    return "Saved dates: " + ", ".join(r["d"].isoformat() for r in rows)
+
+
+@mcp.tool()
+def list_sources() -> dict[str, Any]:
+    """List every saved file with its hash, fetch time and HTTP code, and the row count per table."""
+    out = _answer("SELECT file, sha256_16, bytes, fetched_at, http, url FROM explore.source_file "
+                  "ORDER BY file", ())
+    with _conn() as c:
+        counts = {}
+        for t in ("nse_bhav", "nse_listing", "nse_delivery", "nse_index", "us_listing", "sec_ticker",
+                  "sec_filing", "sec_fact", "sec_frame", "yahoo_bar", "amfi_nav", "mf_scheme", "mf_nav_hist",
+                  "nse_fo", "nse_etf"):
+            counts[t] = c.execute(f"SELECT count(*) AS n FROM explore.{t}").fetchone()["n"]  # noqa: S608
+    out["table_rows"] = counts
+    return out
+
+
+@mcp.tool()
+def nse_quote(symbol: str, trade_date: str = "") -> dict[str, Any]:
+    """NSE daily price file row (series EQ) for a symbol. Leave trade_date empty for the latest saved day.
+    trade_date is YYYY-MM-DD. Prices are raw as filed, in rupees."""
+    sql_text = ("SELECT trade_date, symbol, series, isin, open, high, low, close, last, prev_close, "
+                "volume, turnover, trades, format, file FROM explore.nse_bhav "
+                "WHERE symbol = upper(%s) AND series = 'EQ' AND (%s = '' OR trade_date = NULLIF(%s,'')::date) "
+                "ORDER BY trade_date DESC LIMIT 1")
+    return _answer(sql_text, (symbol, trade_date, trade_date),
+                   "Not found for that symbol and date. " + _saved_dates("nse_bhav", "trade_date"))
+
+
+@mcp.tool()
+def nse_history(symbol: str) -> dict[str, Any]:
+    """Every saved NSE daily row (series EQ) for a symbol, oldest first. Saved days are sparse."""
+    return _answer("SELECT trade_date, symbol, isin, open, high, low, close, prev_close, volume, file "
+                   "FROM explore.nse_bhav WHERE symbol = upper(%s) AND series = 'EQ' ORDER BY trade_date",
+                   (symbol,), "Symbol not found. " + _saved_dates("nse_bhav", "trade_date"))
+
+
+@mcp.tool()
+def nse_find(query: str) -> dict[str, Any]:
+    """Find NSE listed companies by symbol or name fragment: listing date, ISIN, series, face value."""
+    return _answer("SELECT symbol, name, series, listed_on, isin, face_value, market_lot, file "
+                   "FROM explore.nse_listing WHERE position(lower(%s) in lower(symbol)) > 0 "
+                   "OR position(lower(%s) in lower(name)) > 0 ORDER BY symbol LIMIT 15", (query, query),
+                   "No match in the saved listing.")
+
+
+@mcp.tool()
+def nse_delivery(symbol: str) -> dict[str, Any]:
+    """Delivery data (traded and deliverable quantity, percent) for a symbol on the saved day."""
+    return _answer("SELECT trade_date, symbol, close, traded_qty, deliverable_qty, deliverable_pct, file "
+                   "FROM explore.nse_delivery WHERE symbol = upper(%s) AND series = 'EQ' "
+                   "ORDER BY trade_date", (symbol,), "Symbol not found in the saved delivery file.")
+
+
+@mcp.tool()
+def nse_index(name: str = "") -> dict[str, Any]:
+    """NSE index closes on the saved day. name is a fragment such as 'Nifty 50'; empty lists the first 25."""
+    return _answer("SELECT index_name, index_date, open, high, low, close, points_change, change_pct, "
+                   "pe, pb, div_yield, file FROM explore.nse_index "
+                   "WHERE %s = '' OR position(lower(%s) in lower(index_name)) > 0 "
+                   "ORDER BY index_name LIMIT 25", (name, name), "No index matched.")
+
+
+@mcp.tool()
+def us_find(query: str) -> dict[str, Any]:
+    """Find US listings (Nasdaq Trader directory) by symbol or name fragment. Current names only."""
+    return _answer("SELECT symbol, name, exchange_code, market_category, etf, test_issue, file "
+                   "FROM explore.us_listing WHERE position(lower(%s) in lower(symbol)) > 0 "
+                   "OR position(lower(%s) in lower(name)) > 0 ORDER BY symbol LIMIT 15", (query, query),
+                   "No match in the saved US listings.")
+
+
+@mcp.tool()
+def sec_company(query: str) -> dict[str, Any]:
+    """Map a ticker or company-name fragment to an SEC CIK and exchange."""
+    return _answer("SELECT cik, lpad(cik::text, 10, '0') AS cik10, ticker, name, exchange, file "
+                   "FROM explore.sec_ticker WHERE lower(ticker) = lower(%s) "
+                   "OR position(lower(%s) in lower(name)) > 0 ORDER BY (lower(ticker) = lower(%s)) DESC, "
+                   "ticker LIMIT 15", (query, query, query), "No match in the saved SEC ticker map.")
+
+
+@mcp.tool()
+def sec_filings(cik: int, form: str = "", limit: int = 10) -> dict[str, Any]:
+    """Recent filings saved for a CIK, newest first, with the SEC acceptance time (UTC). form filters
+    (e.g. '10-K', '8-K'). Only issuers whose submissions file was saved are available."""
+    return _answer("SELECT accession, form, filing_date, accepted_at, report_date, items, primary_doc, file "
+                   "FROM explore.sec_filing WHERE cik = %s AND (%s = '' OR form = %s) "
+                   "ORDER BY accepted_at DESC LIMIT %s", (cik, form, form, min(max(limit, 1), 50)),
+                   "No filings saved for that CIK. Only Apple (CIK 320193) is saved so far.")
+
+
+@mcp.tool()
+def sec_facts(cik: int, concept: str, limit: int = 10) -> dict[str, Any]:
+    """Reported values of one us-gaap concept (e.g. 'Assets') for a CIK, newest filing first. 'filed' is a
+    date only; 'accepted_at' joins in from the filing when that filing is saved."""
+    return _answer("SELECT f.concept, f.unit, f.period_end, f.val, f.fy, f.fp, f.form, f.accn, f.filed, "
+                   "s.accepted_at, f.file FROM explore.sec_fact f "
+                   "LEFT JOIN explore.sec_filing s ON s.accession = f.accn "
+                   "WHERE f.cik = %s AND f.taxonomy = 'us-gaap' AND f.concept = %s "
+                   "ORDER BY f.filed DESC, f.period_end DESC LIMIT %s",
+                   (cik, concept, min(max(limit, 1), 50)),
+                   "No facts saved for that CIK and concept. Only Apple's company facts are saved so far.")
+
+
+@mcp.tool()
+def sec_frame(top: int = 10) -> dict[str, Any]:
+    """The saved cross-section (Assets, calendar Q3 2025): the largest issuers by reported value."""
+    return _answer("SELECT concept, period, unit, cik, entity, loc, period_end, val, accn, file "
+                   "FROM explore.sec_frame ORDER BY val DESC LIMIT %s", (min(max(top, 1), 50),))
+
+
+@mcp.tool()
+def yahoo_bars(symbol: str) -> dict[str, Any]:
+    """Saved Yahoo daily bars for a symbol such as 'AAPL' or 'RELIANCE.NS'. Exploration only: unofficial."""
+    return _answer("SELECT symbol, bar_date, currency, open, high, low, close, volume, file "
+                   "FROM explore.yahoo_bar WHERE symbol = upper(%s) ORDER BY bar_date", (symbol,),
+                   "Only AAPL and RELIANCE.NS are saved.")
+
+
+# --- Indian stocks: movers, ranges, screen -------------------------------------------------------
+
+def _latest(table: str, column: str = "trade_date") -> str:
+    with _conn() as c:
+        return c.execute(f"SELECT max({column}) AS d FROM explore.{table}").fetchone()["d"].isoformat()  # noqa: S608
+
+
+@mcp.tool()
+def nse_movers(kind: str = "gainers", trade_date: str = "", limit: int = 10) -> dict[str, Any]:
+    """Ranked EQ rows of one saved NSE day. kind: gainers or losers (percent change of close against the
+    previous close), volume or value (most traded). Empty trade_date means the latest saved day."""
+    day = trade_date or _latest("nse_bhav")
+    order = {"gainers": "pct DESC", "losers": "pct ASC", "volume": "volume DESC",
+             "value": "turnover DESC"}.get(kind)
+    if order is None:
+        return {"error": "kind must be gainers, losers, volume or value"}
+    return _answer("SELECT trade_date, symbol, close, prev_close, "
+                   "round((close - prev_close) / NULLIF(prev_close, 0) * 100, 2) AS pct, volume, turnover, file "
+                   "FROM explore.nse_bhav WHERE series = 'EQ' AND trade_date = %s AND prev_close > 0 "
+                   f"ORDER BY {order} NULLS LAST LIMIT %s",  # noqa: S608 (order comes from a fixed map)
+                   (day, min(max(limit, 1), 50)), "No such day. " + _saved_dates("nse_bhav", "trade_date"))
+
+
+@mcp.tool()
+def nse_range(symbol: str, as_of: str) -> dict[str, Any]:
+    """High and low of the saved days in the 365 days up to and including as_of (YYYY-MM-DD), and how many
+    days are saved in that window. With sparse saved days this is NOT a true 52-week range."""
+    return _answer("SELECT symbol, max(high) AS high, min(low) AS low, count(*) AS days_saved, "
+                   "min(trade_date) AS first_day, max(trade_date) AS last_day "
+                   "FROM explore.nse_bhav WHERE symbol = upper(%s) AND series = 'EQ' "
+                   "AND trade_date <= %s::date AND trade_date > %s::date - 365 GROUP BY symbol",
+                   (symbol, as_of, as_of), "No saved day for that symbol in the window.")
+
+
+@mcp.tool()
+def nse_screen(min_price: float = 0, max_price: float = 100000000, min_volume: int = 0,
+               min_delivery_pct: float = 0, limit: int = 20) -> dict[str, Any]:
+    """Filter the latest saved day by price, volume and delivery percent. There is no P/E, ROE or market
+    cap in the saved files, so those filters do not exist."""
+    return _answer("SELECT b.trade_date, b.symbol, b.close, b.volume, d.deliverable_pct, b.file "
+                   "FROM explore.nse_bhav b LEFT JOIN explore.nse_delivery d "
+                   "ON d.trade_date = b.trade_date AND d.symbol = b.symbol AND d.series = b.series "
+                   "WHERE b.series = 'EQ' AND b.trade_date = (SELECT max(trade_date) FROM explore.nse_bhav) "
+                   "AND b.close BETWEEN %s AND %s AND b.volume >= %s "
+                   "AND coalesce(d.deliverable_pct, 0) >= %s ORDER BY b.volume DESC LIMIT %s",
+                   (min_price, max_price, min_volume, min_delivery_pct, min(max(limit, 1), 100)))
+
+
+@mcp.tool()
+def nse_sgb(trade_date: str = "") -> dict[str, Any]:
+    """Sovereign Gold Bond rows (series GB) in the saved NSE price file."""
+    return _answer("SELECT trade_date, symbol, close, prev_close, volume, file FROM explore.nse_bhav "
+                   "WHERE series = 'GB' AND trade_date = coalesce(NULLIF(%s,'')::date, "
+                   "(SELECT max(trade_date) FROM explore.nse_bhav)) ORDER BY symbol", (trade_date,),
+                   "No GB rows for that day.")
+
+
+# --- Indices and ETFs ----------------------------------------------------------------------------
+
+@mcp.tool()
+def nse_index_rank(limit: int = 15, worst: bool = False) -> dict[str, Any]:
+    """All NSE indices of the saved day ranked by percent change (sector performance is the Nifty sector
+    indices among them)."""
+    return _answer("SELECT index_name, index_date, close, change_pct, pe, pb, div_yield, file "
+                   "FROM explore.nse_index ORDER BY change_pct " + ("ASC" if worst else "DESC")
+                   + " NULLS LAST LIMIT %s", (min(max(limit, 1), 200),))
+
+
+@mcp.tool()
+def nse_etfs(query: str = "") -> dict[str, Any]:
+    """NSE ETFs (Gold, Debt, Equity, International) from the saved ETF list, with the latest saved close."""
+    return _answer("SELECT e.symbol, e.name, e.underlying, e.etf_underlying, e.listed_on, b.trade_date, "
+                   "b.close, b.volume, e.file FROM explore.nse_etf e LEFT JOIN explore.nse_bhav b "
+                   "ON b.symbol = e.symbol AND b.series IN ('EQ','BE') AND "
+                   "b.trade_date = (SELECT max(trade_date) FROM explore.nse_bhav) "
+                   "WHERE %s = '' OR position(lower(%s) in lower(e.symbol || ' ' || e.name || ' ' || "
+                   "e.underlying)) > 0 ORDER BY e.symbol LIMIT 30", (query, query), "No ETF matched.")
+
+
+# --- Futures and options (saved F&O price file) --------------------------------------------------
+
+@mcp.tool()
+def fo_expiries(symbol: str) -> dict[str, Any]:
+    """Saved F&O expiries for an index or stock underlying, with contract counts."""
+    return _answer("SELECT trade_date, symbol, expiry, count(*) AS contracts, "
+                   "count(*) FILTER (WHERE opt_type IS NULL) AS futures, max(file) AS file "
+                   "FROM explore.nse_fo WHERE symbol = upper(%s) GROUP BY trade_date, symbol, expiry "
+                   "ORDER BY trade_date DESC, expiry", (symbol,), "No F&O rows for that symbol.")
+
+
+@mcp.tool()
+def fo_chain(symbol: str, expiry: str, trade_date: str = "") -> dict[str, Any]:
+    """Option chain of the saved day: per strike, call and put close and open interest. expiry is
+    YYYY-MM-DD. There is no implied volatility in the saved file."""
+    day = trade_date or _latest("nse_fo")
+    return _answer("SELECT strike, "
+                   "max(close) FILTER (WHERE opt_type='CE') AS call_close, "
+                   "max(open_interest) FILTER (WHERE opt_type='CE') AS call_oi, "
+                   "max(change_in_oi) FILTER (WHERE opt_type='CE') AS call_oi_change, "
+                   "max(close) FILTER (WHERE opt_type='PE') AS put_close, "
+                   "max(open_interest) FILTER (WHERE opt_type='PE') AS put_oi, "
+                   "max(change_in_oi) FILTER (WHERE opt_type='PE') AS put_oi_change, "
+                   "max(underlying) AS underlying, max(file) AS file "
+                   "FROM explore.nse_fo WHERE symbol = upper(%s) AND expiry = %s::date AND trade_date = %s::date "
+                   "AND opt_type IN ('CE','PE') GROUP BY strike ORDER BY strike", (symbol, expiry, day),
+                   "No chain for that symbol, expiry and day. Use fo_expiries.")
+
+
+def _oi_rows(symbol: str, expiry: str, day: str) -> list[dict[str, Any]]:
+    """Open-interest rows of one saved day for an underlying; all expiries when expiry is empty."""
+    sql_text = ("SELECT strike, opt_type, open_interest FROM explore.nse_fo WHERE symbol = upper(%s) "
+                "AND trade_date = %s::date AND opt_type IN ('CE','PE') "
+                "AND (%s = '' OR expiry = NULLIF(%s,'')::date)")
+    with _conn() as c:
+        return c.execute(sql_text, (symbol, day, expiry, expiry)).fetchall()
+
+
+@mcp.tool()
+def fo_pcr(symbol: str, expiry: str = "", trade_date: str = "") -> dict[str, Any]:
+    """Put-call ratio by open interest for one saved day (all expiries when expiry is empty). Computed by
+    code from the saved file; it is a ratio, not a signal."""
+    day = trade_date or _latest("nse_fo")
+    rows = _oi_rows(symbol, expiry, day)
+    puts = sum(int(r["open_interest"] or 0) for r in rows if r["opt_type"] == "PE")
+    calls = sum(int(r["open_interest"] or 0) for r in rows if r["opt_type"] == "CE")
+    return {"symbol": symbol.upper(), "trade_date": day, "expiry": expiry or "all", "put_oi": puts,
+            "call_oi": calls, "pcr": calc.pcr(puts, calls), "caveat": CAVEAT}
+
+
+@mcp.tool()
+def fo_max_pain(symbol: str, expiry: str, trade_date: str = "") -> dict[str, Any]:
+    """Max-pain strike (where option writers' total payout is least) from the saved open interest."""
+    day = trade_date or _latest("nse_fo")
+    chain = [(r["strike"], r["opt_type"], int(r["open_interest"] or 0)) for r in _oi_rows(symbol, expiry, day)]
+    return {"symbol": symbol.upper(), "trade_date": day, "expiry": expiry, "result": calc.max_pain(chain),
+            "caveat": CAVEAT}
+
+
+@mcp.tool()
+def fo_futures(symbol: str, trade_date: str = "") -> dict[str, Any]:
+    """Futures contracts of the saved day: expiry, close, settle, open interest, volume, lot size."""
+    day = trade_date or _latest("nse_fo")
+    return _answer("SELECT trade_date, symbol, instrument, expiry, close, settle, underlying, open_interest, "
+                   "change_in_oi, volume, lot, file FROM explore.nse_fo WHERE symbol = upper(%s) "
+                   "AND opt_type IS NULL AND trade_date = %s::date ORDER BY expiry", (symbol, day),
+                   "No futures for that symbol and day.")
+
+
+# --- Mutual funds (AMFI NAV file and mfapi.in history) -------------------------------------------
+
+@mcp.tool()
+def mf_search(query: str, limit: int = 15) -> dict[str, Any]:
+    """Search the saved AMFI NAV file (about 14,500 scheme lines) by scheme name, AMC or category fragment."""
+    return _answer("SELECT scheme_code, name, plan, option, amc, category, nav, nav_date, file "
+                   "FROM explore.amfi_nav WHERE position(lower(%s) in lower(name || ' ' || coalesce(amc,'') "
+                   "|| ' ' || coalesce(category,''))) > 0 ORDER BY name LIMIT %s",
+                   (query, min(max(limit, 1), 50)), "No scheme matched.")
+
+
+@mcp.tool()
+def mf_nav(scheme_code: int) -> dict[str, Any]:
+    """Latest saved NAV for a scheme code, with its ISINs, AMC and category."""
+    return _answer("SELECT scheme_code, name, plan, option, amc, category, isin_payout_growth, isin_reinvest, "
+                   "nav, nav_date, file FROM explore.amfi_nav WHERE scheme_code = %s", (scheme_code,),
+                   "Scheme code not in the saved AMFI file.")
+
+
+@mcp.tool()
+def mf_history(scheme_code: int, from_date: str = "", to_date: str = "") -> dict[str, Any]:
+    """Saved NAV history for a scheme (only schemes whose mfapi.in history was saved; see mf_saved)."""
+    return _answer("SELECT scheme_code, nav_date, nav, file FROM explore.mf_nav_hist WHERE scheme_code = %s "
+                   "AND (%s = '' OR nav_date >= NULLIF(%s,'')::date) "
+                   "AND (%s = '' OR nav_date <= NULLIF(%s,'')::date) ORDER BY nav_date",
+                   (scheme_code, from_date, from_date, to_date, to_date),
+                   "No history saved for that scheme. Use mf_saved.")
+
+
+@mcp.tool()
+def mf_saved() -> dict[str, Any]:
+    """Schemes whose full NAV history is saved, with the date range."""
+    return _answer("SELECT s.scheme_code, s.name, s.fund_house, s.scheme_category, count(*) AS days, "
+                   "min(h.nav_date) AS first_day, max(h.nav_date) AS last_day, max(h.file) AS file "
+                   "FROM explore.mf_scheme s JOIN explore.mf_nav_hist h USING (scheme_code) "
+                   "GROUP BY s.scheme_code, s.name, s.fund_house, s.scheme_category ORDER BY s.name", ())
+
+
+@mcp.tool()
+def mf_categories() -> dict[str, Any]:
+    """AMFI categories in the saved NAV file with the number of scheme lines in each."""
+    return _answer("SELECT category, count(*) AS schemes FROM explore.amfi_nav GROUP BY category "
+                   "ORDER BY schemes DESC", ())
+
+
+@mcp.tool()
+def mf_compare(scheme_codes: list[int]) -> dict[str, Any]:
+    """Side-by-side latest NAV and percent returns over 30, 91, 182 and 365 days, for up to 5 schemes whose
+    history is saved. Computed by code from saved NAVs; point-to-point, not a performance claim."""
+    out: list[dict[str, Any]] = []
+    with _conn() as c:
+        for code in scheme_codes[:5]:
+            meta = c.execute("SELECT name FROM explore.mf_scheme WHERE scheme_code = %s", (code,)).fetchone()
+            hist = c.execute("SELECT nav_date, nav FROM explore.mf_nav_hist WHERE scheme_code = %s "
+                             "ORDER BY nav_date", (code,)).fetchall()
+            out.append({"scheme_code": code, "name": meta["name"] if meta else None,
+                        "latest_nav": _plain(hist[-1]["nav"]) if hist else None,
+                        "latest_date": hist[-1]["nav_date"].isoformat() if hist else None,
+                        "returns_pct": calc.returns_over([(h["nav_date"].isoformat(), h["nav"]) for h in hist],
+                                                         [30, 91, 182, 365]) if hist else "no history saved"})
+    return {"schemes": out, "caveat": CAVEAT}
+
+
+# --- Technical analysis over saved bars ----------------------------------------------------------
+
+def _bars(symbol: str, source: str, as_of: str) -> list[dict[str, Any]]:
+    """Oldest-first saved bars up to as_of from NSE price files ('nse') or Yahoo ('yahoo')."""
+    if source == "yahoo":
+        q = ("SELECT bar_date AS d, open, high, low, close FROM explore.yahoo_bar WHERE symbol = upper(%s) "
+             "AND bar_date <= %s::date ORDER BY bar_date")
+    else:
+        q = ("SELECT trade_date AS d, open, high, low, close FROM explore.nse_bhav WHERE symbol = upper(%s) "
+             "AND series = 'EQ' AND trade_date <= %s::date ORDER BY trade_date")
+    with _conn() as c:
+        return c.execute(q, (symbol, as_of)).fetchall()
+
+
+@mcp.tool()
+def ta_indicators(symbol: str, as_of: str, source: str = "nse") -> dict[str, Any]:
+    """SMA20/50, RSI14, MACD(12,26,9) and Bollinger20 from the saved bars up to as_of. source is nse or
+    yahoo. An indicator that needs more bars than are saved says so; nothing is guessed."""
+    bars = _bars(symbol, source, as_of)
+    return {"symbol": symbol.upper(), "source": source, "as_of": as_of,
+            "indicators": calc.indicators([b["close"] for b in bars]), "caveat": CAVEAT}
+
+
+@mcp.tool()
+def ta_levels(symbol: str, as_of: str, source: str = "nse") -> dict[str, Any]:
+    """Pivot, support and resistance from the last saved bar up to as_of, and the range of all saved bars."""
+    bars = _bars(symbol, source, as_of)
+    return {"symbol": symbol.upper(), "source": source, "as_of": as_of, "levels": calc.levels(bars),
+            "caveat": CAVEAT}
+
+
+@mcp.tool()
+def ta_candles(symbol: str, as_of: str, source: str = "nse") -> dict[str, Any]:
+    """Doji, hammer and engulfing patterns among the saved bars up to as_of, with the date of each."""
+    bars = _bars(symbol, source, as_of)
+    found = [{"date": bars[int(f["index"])]["d"].isoformat(), "pattern": f["pattern"]}
+             for f in calc.candles(bars)]
+    return {"symbol": symbol.upper(), "source": source, "as_of": as_of, "bars": len(bars), "patterns": found,
+            "caveat": CAVEAT}
+
+
+# --- US company financials from SEC facts --------------------------------------------------------
+
+_STATEMENT = {
+    "income": ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "CostOfRevenue", "GrossProfit",
+               "OperatingIncomeLoss", "NetIncomeLoss", "EarningsPerShareDiluted"],
+    "balance": ["Assets", "Liabilities", "StockholdersEquity", "CashAndCashEquivalentsAtCarryingValue",
+                "LongTermDebt"],
+    "cashflow": ["NetCashProvidedByUsedInOperatingActivities", "NetCashProvidedByUsedInInvestingActivities",
+                 "NetCashProvidedByUsedInFinancingActivities", "PaymentsToAcquirePropertyPlantAndEquipment"],
+}
+
+
+@mcp.tool()
+def sec_financials(cik: int, statement: str = "income") -> dict[str, Any]:
+    """Annual (10-K) values of the main us-gaap concepts of a statement: income, balance or cashflow, for the
+    last three fiscal years saved. One row per concept and period: the newest filed value."""
+    concepts = _STATEMENT.get(statement)
+    if concepts is None:
+        return {"error": "statement must be income, balance or cashflow"}
+    return _answer("SELECT DISTINCT ON (concept, period_end) concept, unit, period_end, val, fy, fp, form, accn, "
+                   "filed, file FROM explore.sec_fact WHERE cik = %s AND taxonomy = 'us-gaap' "
+                   "AND concept = ANY(%s) AND form = '10-K' AND fp = 'FY' AND period_end >= "
+                   "(SELECT max(period_end) FROM explore.sec_fact WHERE cik = %s AND form = '10-K') - 1100 "
+                   "ORDER BY concept, period_end DESC, filed DESC", (cik, concepts, cik),
+                   "No 10-K facts saved for that CIK. Only Apple (CIK 320193) is saved so far.")
+
+
+if __name__ == "__main__":
+    mcp.run()
