@@ -137,10 +137,12 @@ def nse_lists() -> None:
 def yahoo(symbols: list[str], refresh: bool = False) -> None:
     for i, s in enumerate(symbols, 1):
         rel = f"yahoo/chart_{s.replace('.', '_').replace('-', '_')}.json"
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{s}?range=max&interval=1d&events=div%2Csplits"
-        # force: replaces the one-month probe files with full history
+        # range=max silently returns 3-month bars with interval=1d; explicit period1/period2 gives daily bars
+        url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{s}?period1=0&period2={int(time.time())}"
+               "&interval=1d&events=div%2Csplits")
+        # force: replaces probe files and earlier coarse (3mo) files with daily history
         existing = DATA / rel
-        if not refresh and existing.exists() and existing.stat().st_size > 20000:
+        if not refresh and existing.exists() and b'"dataGranularity":"1d"' in existing.read_bytes()[:4000]:
             continue
         fetch(url, rel, force=True)
         if i % 50 == 0:

@@ -91,6 +91,14 @@ case "${1:-up}" in
   refresh)   # weekly: re-fetch Yahoo history and SEC facts for tracked symbols, then rebuild
     bash "$0" collect refresh && bash "$0" load && bash "$0" test-pit
     ;;
+  graph)     # rebuild schema graph (sectors, companies, supply links) from saved files and the two optional CSVs
+    secrets
+    docker run --rm --network $NET "${mounts[@]}" -e MM_PG_ADMIN_PASSWORD -e PGHOST=$PG -e PGDATABASE=mm_local $IMG python /app/graph_loader.py
+    ;;
+  eval)      # evaluation of the risk and graph tools on a fixed basket of US and Indian stocks
+    secrets
+    docker run --rm --network $NET -v "$HERE/tests:/tests:ro" "${client_env[@]}" -e MM_PG_READER_PASSWORD $IMG python /tests/eval_stocks.py
+    ;;
   test-quant)
     docker run --rm -v "$HERE/tests:/tests:ro" $IMG python /tests/test_quant.py
     ;;

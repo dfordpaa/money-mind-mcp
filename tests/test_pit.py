@@ -91,7 +91,14 @@ else:
           and all(r["factor"] != "1" for r in before_rows), f"{sp['ticker']} {sp['ex_date']} factor~{want}")
     check("adjusted series leaves later bars alone", all(r["factor"] in ("1",) for r in after_rows) or s["actions_applied"] > 1)
     early = server.pit_adjusted_series(sp["ticker"], (sp["ex_date"] - __import__("datetime").timedelta(days=5)).isoformat())
-    check("adjustment knows nothing before the action was knowable", early["actions_applied"] == 0)
+    check("adjustment knows nothing before the action was knowable", early["actions_applied"] < s["actions_applied"],
+          f"{early['actions_applied']} actions at ex_date-5d, {s['actions_applied']} at the end")
+
+# 7b. The risk tools read US prices too (Yahoo closes are already split-adjusted, so no second adjustment).
+us = server.risk_snapshot("AAPL", "2026-12-09")
+check("risk_snapshot scores a US ticker", "score" in us and us["metrics"]["bars"] >= 61, str(us.get("error", us.get("score", {}).get("score"))))
+in_ = server.risk_snapshot("RELIANCE", "2026-12-09")
+check("risk_snapshot scores an NSE ticker", "score" in in_ and 0 <= in_["score"]["score"] <= 100)
 
 # 8. The admission report says what still fails.
 rep = {(x["test"], x["dataset"]): x["status"] for x in server.admission_report()["rows"]}

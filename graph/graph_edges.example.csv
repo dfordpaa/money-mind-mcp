@@ -1,0 +1,2 @@
+supplier,customer,relation,source,note
+NSE:SUPPLIERSYMBOL,US:CUSTOMERTICKER,supplies,"the document that states this link (name and date)","delete this placeholder row"

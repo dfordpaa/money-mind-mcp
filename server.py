@@ -7,6 +7,7 @@ Values are returned exactly as stored; only the ranking, ratio and indicator too
 from __future__ import annotations
 
 import os
+import re
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -655,10 +656,10 @@ RISK_CAVEAT = ("Descriptive, deterministic measures from saved prices and flagge
 
 
 def _instruments(c: Any, symbol: str) -> list[int]:
-    """Instrument ids for a ticker that have saved closes, most history first."""
+    """Instrument ids for a ticker that have saved closes (NSE raw close, or Yahoo close for US names), most history first."""
     rows = c.execute(
         "SELECT tk.instrument_id, count(*) AS n FROM pit.instrument_ticker tk JOIN pit.observation o "
-        "ON o.instrument_id = tk.instrument_id AND o.field = 'close' WHERE tk.ticker = upper(%s) "
+        "ON o.instrument_id = tk.instrument_id AND o.field IN ('close', 'yahoo_close') WHERE tk.ticker = upper(%s) "
         "GROUP BY tk.instrument_id ORDER BY n DESC", (symbol,)).fetchall()
     return [r["instrument_id"] for r in rows]
 
@@ -668,7 +669,7 @@ def _adjusted_bars(c: Any, ids: list[int], t: str, lookback_days: int = 460) -> 
     are applied by code: price factor = ratio_den / ratio_num for every split with ex_date after the bar."""
     px = c.execute(
         "SELECT o.instrument_id, o.event_at::date AS d, o.field, o.value_num FROM pit.obs_as_of(%s::timestamptz) o "
-        "WHERE o.instrument_id = ANY(%s) AND o.field IN ('close','volume') "
+        "WHERE o.instrument_id = ANY(%s) AND o.field IN ('close','yahoo_close','volume') "
         "AND o.event_at >= %s::timestamptz - make_interval(days => %s) ORDER BY o.instrument_id, o.event_at",
         (t, ids, t, lookback_days)).fetchall()
     acts = c.execute(
@@ -677,16 +678,19 @@ def _adjusted_bars(c: Any, ids: list[int], t: str, lookback_days: int = 460) -> 
     splits: dict[int, list[tuple[date, float]]] = {}
     for a in acts:
         splits.setdefault(a["instrument_id"], []).append((a["ex_date"], float(a["ratio_den"] / a["ratio_num"])))
-    closes: dict[tuple[int, date], float] = {}
+    raw: dict[tuple[int, date], float] = {}     # NSE closes as filed: split-adjusted here by code
+    yah: dict[tuple[int, date], float] = {}     # Yahoo closes: already split-adjusted by Yahoo, so not adjusted again
     vols: dict[tuple[int, date], float] = {}
     for r in px:
-        (closes if r["field"] == "close" else vols)[(r["instrument_id"], r["d"])] = float(r["value_num"])
+        {"close": raw, "yahoo_close": yah, "volume": vols}[r["field"]][(r["instrument_id"], r["d"])] = float(r["value_num"])
+    has_raw = {iid for iid, _ in raw}
     out: dict[int, list[quant.Bar]] = {}
-    for (iid, d), cl in sorted(closes.items()):
+    for (iid, d), cl in sorted(list(raw.items()) + [kv for kv in yah.items() if kv[0][0] not in has_raw]):
         f = 1.0
-        for ex, fac in splits.get(iid, []):
-            if ex > d:
-                f *= fac
+        if iid in has_raw:
+            for ex, fac in splits.get(iid, []):
+                if ex > d:
+                    f *= fac
         out.setdefault(iid, []).append((d, cl * f, vols.get((iid, d))))
     return out
 
@@ -712,19 +716,23 @@ def risk_snapshot(symbol: str, as_of: str) -> dict[str, Any]:
         ids = _instruments(c, symbol)
         if not ids:
             return {"error": "No saved prices for that ticker.", "caveat": RISK_CAVEAT}
-        iid = ids[0]
-        bars = _adjusted_bars(c, [iid], t).get(iid, [])
-        m = quant.metrics(bars)
-        if m is None:
-            return {"error": f"Only {len(bars)} bars knowable at that time; 61 are needed.", "caveat": RISK_CAVEAT}
-        fl = _flags(c, [iid], t, 90)
-        ev = quant.event_load(fl.get(iid, []), bars[-1][0])
-        docs = c.execute(
-            "SELECT d.kind, d.knowable_at, d.title, d.url, array_agg(f.flag ORDER BY f.flag) AS flags FROM pit.document d "
-            "JOIN pit.document_flag f USING (document_id) WHERE d.instrument_id = %s AND d.knowable_at <= %s::timestamptz "
-            "AND d.knowable_at >= %s::timestamptz - interval '90 days' AND f.severity < 0 "
-            "GROUP BY d.document_id ORDER BY d.knowable_at DESC LIMIT 10", (iid, t, t)).fetchall()
-    return {"symbol": symbol.upper(), "instrument_id": iid, "as_of": as_of, "metrics": m, "events_90d": ev,
+        return _risk_core(c, ids[0], symbol.upper(), as_of, t)
+
+
+def _risk_core(c: Any, iid: int, label: str, as_of: str, t: str) -> dict[str, Any]:
+    """Risk profile of one instrument at t. Takes an open connection; returns an error dict when bars are too few."""
+    bars = _adjusted_bars(c, [iid], t).get(iid, [])
+    m = quant.metrics(bars)
+    if m is None:
+        return {"error": f"Only {len(bars)} bars knowable at that time; 61 are needed.", "caveat": RISK_CAVEAT}
+    fl = _flags(c, [iid], t, 90)
+    ev = quant.event_load(fl.get(iid, []), bars[-1][0])
+    docs = c.execute(
+        "SELECT d.kind, d.knowable_at, d.title, d.url, array_agg(f.flag ORDER BY f.flag) AS flags FROM pit.document d "
+        "JOIN pit.document_flag f USING (document_id) WHERE d.instrument_id = %s AND d.knowable_at <= %s::timestamptz "
+        "AND d.knowable_at >= %s::timestamptz - interval '90 days' AND f.severity < 0 "
+        "GROUP BY d.document_id ORDER BY d.knowable_at DESC LIMIT 10", (iid, t, t)).fetchall()
+    return {"symbol": label, "instrument_id": iid, "as_of": as_of, "metrics": m, "events_90d": ev,
             "score": quant.score(m, ev["adverse"]),
             "recent_adverse_documents": [{k: _plain(v) for k, v in d.items()} for d in docs],
             "note": "Prices are split-adjusted from saved corporate actions where they exist (see ca_list).",
@@ -869,6 +877,187 @@ def filings_list(symbol: str = "", form: str = "", as_of: str = "2100-01-01", li
         "AND d.instrument_id IN (SELECT instrument_id FROM pit.instrument_ticker WHERE ticker = upper(%s)) "
         "AND (%s = '' OR d.form = %s) ORDER BY d.knowable_at DESC LIMIT %s", (_ts(as_of), symbol, form, form, limit),
         "No saved filings for that ticker. Only the collected US companies have filing lists.")
+
+# --- knowledge graph (sectors, companies, supply links) and stateless watchlists -----------------------------
+# The graph holds companies, sectors and supplier-customer links, built by graph_loader.py from saved files and
+# two optional CSVs. A watchlist is a list of tickers passed in per call and tagged 'view' (observing) or
+# 'portfolio' (actively held). Nothing about a person is stored (RB-3): the lists exist only for the call.
+GRAPH_NOTE = ("Sector comes from the NSE index lists (one industry per company) and SEC SIC codes (one per company). "
+              "Supplier and customer links exist only where a CSV row names a source; there is no automatic source.")
+
+
+def _node(c: Any, text: str) -> dict[str, Any] | None:
+    """graph.company row for 'NSE:SYM', 'US:TICKER' or a bare ticker (NSE tried first)."""
+    t = text.strip()
+    cands = [t.upper()] if re.match(r"^(NSE|US):", t, re.I) else [f"NSE:{t.upper()}", f"US:{t.upper()}"]
+    for nid in cands:
+        r = c.execute("SELECT * FROM graph.company WHERE node_id = %s", (nid,)).fetchone()
+        if r:
+            return r
+    return None
+
+
+def _sectors(c: Any, nid: str) -> list[str]:
+    return [r["label"] for r in c.execute(
+        "SELECT s.label FROM graph.company_sector cs JOIN graph.sector s USING (sector_id) WHERE cs.node_id = %s ORDER BY 1",
+        (nid,)).fetchall()]
+
+
+def _links(c: Any, nid: str) -> dict[str, list[dict[str, Any]]]:
+    sup = c.execute("SELECT e.src AS node_id, co.name, e.relation, e.source FROM graph.edge e JOIN graph.company co "
+                    "ON co.node_id = e.src WHERE e.dst = %s", (nid,)).fetchall()
+    cus = c.execute("SELECT e.dst AS node_id, co.name, e.relation, e.source FROM graph.edge e JOIN graph.company co "
+                    "ON co.node_id = e.dst WHERE e.src = %s", (nid,)).fetchall()
+    return {"suppliers": [dict(r) for r in sup], "customers": [dict(r) for r in cus]}
+
+
+@mcp.tool()
+def graph_company(symbol: str, depth: int = 2) -> dict[str, Any]:
+    """Where a company sits in the graph: its sectors, how many peers share each sector, and its suppliers and
+    customers out to `depth` hops (1 to 3). Use NSE:SYMBOL or US:TICKER, or a bare ticker."""
+    depth = max(1, min(depth, 3))
+    with _conn() as c:
+        n = _node(c, symbol)
+        if n is None:
+            return {"error": "Not in the graph. Run `bash run.sh graph` after a load, or the ticker is not in a saved list.",
+                    "note": GRAPH_NOTE}
+        sectors = []
+        for r in c.execute("SELECT s.sector_id, s.label, cs.basis, cs.source FROM graph.company_sector cs "
+                           "JOIN graph.sector s USING (sector_id) WHERE cs.node_id = %s ORDER BY 2", (n["node_id"],)).fetchall():
+            peers = c.execute("SELECT co.node_id FROM graph.company_sector cs JOIN graph.company co USING (node_id) "
+                              "WHERE cs.sector_id = %s AND cs.node_id <> %s ORDER BY co.node_id LIMIT 12",
+                              (r["sector_id"], n["node_id"])).fetchall()
+            total = c.execute("SELECT count(*) AS n FROM graph.company_sector WHERE sector_id = %s", (r["sector_id"],)).fetchone()["n"]
+            sectors.append({"sector": r["label"], "basis": r["basis"], "source": r["source"],
+                            "companies_in_sector": total, "sample_peers": [p["node_id"] for p in peers]})
+        up, down, seen = [], [], {n["node_id"]}
+        frontier = [n["node_id"]]
+        for hop in range(1, depth + 1):
+            nxt = []
+            for f in frontier:
+                for s in _links(c, f)["suppliers"]:
+                    if s["node_id"] not in seen:
+                        seen.add(s["node_id"]); nxt.append(s["node_id"]); up.append(s | {"hop": hop, "via": f})
+            frontier = nxt
+        seen, frontier = {n["node_id"]}, [n["node_id"]]
+        for hop in range(1, depth + 1):
+            nxt = []
+            for f in frontier:
+                for s in _links(c, f)["customers"]:
+                    if s["node_id"] not in seen:
+                        seen.add(s["node_id"]); nxt.append(s["node_id"]); down.append(s | {"hop": hop, "via": f})
+            frontier = nxt
+    return {"company": {k: _plain(v) for k, v in n.items()}, "sectors": sectors, "suppliers_upstream": up,
+            "customers_downstream": down, "multi_sector": len(sectors) > 1,
+            "note": GRAPH_NOTE + (" No supplier or customer rows are recorded for this company." if not up and not down else "")}
+
+
+@mcp.tool()
+def graph_sector(sector: str, limit: int = 60) -> dict[str, Any]:
+    """Companies in every sector whose name contains the text (case-insensitive), with each company's other sectors.
+    Examples: 'Metals', 'Pharma', 'Semiconductors', 'Electronic Computers'."""
+    return _answer(
+        "SELECT s.label AS sector, s.scheme, co.node_id, co.name, (SELECT array_agg(s2.label ORDER BY s2.label) "
+        "FROM graph.company_sector c2 JOIN graph.sector s2 USING (sector_id) WHERE c2.node_id = co.node_id "
+        "AND c2.sector_id <> s.sector_id) AS also_in FROM graph.sector s JOIN graph.company_sector cs USING (sector_id) "
+        "JOIN graph.company co USING (node_id) WHERE s.label ILIKE '%%' || %s || '%%' ORDER BY s.label, co.node_id LIMIT %s",
+        (sector, limit), "No sector matches that text. Try graph_company on a ticker to see its sector names.")
+
+
+def _resolve_list(c: Any, names: list[str]) -> list[dict[str, Any]]:
+    out = []
+    for raw in names:
+        n = _node(c, raw)
+        out.append({"input": raw, "node": n})
+    return out
+
+
+def _score_nodes(c: Any, items: list[dict[str, Any]], as_of: str, kind: str) -> list[dict[str, Any]]:
+    t = _ts(as_of)
+    rows = []
+    for it in items:
+        n = it["node"]
+        if n is None or n["instrument_id"] is None:
+            rows.append({"input": it["input"], "kind": kind, "error": "Not in the graph or no saved prices."})
+            continue
+        r = _risk_core(c, n["instrument_id"], n["node_id"], as_of, t)
+        if "error" in r:
+            rows.append({"input": it["input"], "node_id": n["node_id"], "kind": kind, "error": r["error"]})
+            continue
+        rows.append({"input": it["input"], "node_id": n["node_id"], "kind": kind, "sectors": _sectors(c, n["node_id"]),
+                     "score": r["score"]["score"], "band": r["score"]["band"], "vol60": r["metrics"]["vol60"],
+                     "drawdown_now": r["metrics"]["drawdown_now"], "cvar95_1d": r["metrics"]["cvar95_1d"],
+                     "adverse_flags_90d": r["events_90d"]["adverse"],
+                     "latest_adverse": [d["title"] for d in r["recent_adverse_documents"][:3]]})
+    return rows
+
+
+@mcp.tool()
+def watchlist_score(tickers: list[str], kind: str, as_of: str) -> dict[str, Any]:
+    """Score a list of tickers as they stood at as_of. kind is 'view' (names the user is only observing) or
+    'portfolio' (names actively held). Adds sector concentration and any supplier or customer links between the
+    names. The list is used for this call only and is not stored."""
+    if kind not in ("view", "portfolio"):
+        return {"error": "kind must be 'view' or 'portfolio'."}
+    with _conn() as c:
+        rows = _score_nodes(c, _resolve_list(c, tickers), as_of, kind)
+        ids = [r["node_id"] for r in rows if "node_id" in r]
+        links = c.execute("SELECT src, dst, relation, source FROM graph.edge WHERE src = ANY(%s) AND dst = ANY(%s)",
+                          (ids, ids)).fetchall() if ids else []
+    scored = [r for r in rows if "score" in r]
+    conc: dict[str, int] = {}
+    for r in scored:
+        for s in r["sectors"]:
+            conc[s] = conc.get(s, 0) + 1
+    return {"kind": kind, "as_of": as_of, "rows": rows,
+            "summary": {"scored": len(scored), "of": len(rows),
+                        "mean_score": round(sum(r["score"] for r in scored) / len(scored), 1) if scored else None,
+                        "high_band": [r["node_id"] for r in scored if r["band"] == "high"],
+                        "sector_counts": dict(sorted(conc.items(), key=lambda kv: -kv[1]))},
+            "links_within_list": [dict(link) for link in links], "note": GRAPH_NOTE, "caveat": RISK_CAVEAT}
+
+
+@mcp.tool()
+def weekly_risk_report(views: list[str], portfolio: list[str], as_of: str, peers_per_name: int = 5) -> dict[str, Any]:
+    """Weekly risk review. Scores the viewed names and the portfolio names separately, then lists same-sector
+    peers that score lower than each name, as a screening list to look at. Also shows suppliers and customers
+    that sit on the lists or score high. Lists are used for this call only. Descriptive screening, not advice."""
+    out: dict[str, Any] = {"as_of": as_of}
+    with _conn() as c:
+        for kind, names in (("view", views), ("portfolio", portfolio)):
+            out[kind] = _score_nodes(c, _resolve_list(c, names), as_of, kind)
+        listed = {r["node_id"] for k in ("view", "portfolio") for r in out[k] if "node_id" in r}
+        review = []
+        for r in out["portfolio"] + out["view"]:
+            if "score" not in r:
+                continue
+            peers = c.execute(
+                "SELECT DISTINCT co.node_id, co.instrument_id FROM graph.company_sector a JOIN graph.company_sector b "
+                "ON a.sector_id = b.sector_id AND b.node_id <> a.node_id JOIN graph.company co ON co.node_id = b.node_id "
+                "WHERE a.node_id = %s AND co.instrument_id IS NOT NULL AND co.node_id <> ALL(%s) ORDER BY co.node_id LIMIT 40",
+                (r["node_id"], list(listed))).fetchall()
+            scored = []
+            for p in peers:
+                s = _risk_core(c, p["instrument_id"], p["node_id"], as_of, _ts(as_of))
+                if "score" in s:
+                    scored.append({"node_id": p["node_id"], "score": s["score"]["score"], "band": s["score"]["band"]})
+            lower = sorted((s for s in scored if s["score"] < r["score"]), key=lambda s: s["score"])[:peers_per_name]
+            review.append({"name": r["node_id"], "kind": r["kind"], "score": r["score"], "band": r["band"],
+                           "lower_scoring_peers_in_same_sector": lower, "peers_checked": len(scored)})
+        exposure = []
+        for r in out["portfolio"]:
+            if "node_id" not in r:
+                continue
+            lk = _links(c, r["node_id"])
+            for side in ("suppliers", "customers"):
+                for x in lk[side]:
+                    exposure.append({"portfolio_name": r["node_id"], "relation": side, "counterparty": x["node_id"],
+                                     "on_a_list": x["node_id"] in listed, "source": x["source"]})
+    out["review"] = review
+    out["supply_exposure"] = exposure
+    out["note"] = GRAPH_NOTE
+    out["caveat"] = RISK_CAVEAT + " Peers listed are a screening aid from sector membership alone, not a suggestion to buy or sell."
+    return out
 
 
 if __name__ == "__main__":
