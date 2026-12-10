@@ -464,5 +464,184 @@ def sec_financials(cik: int, statement: str = "income") -> dict[str, Any]:
                    "No 10-K facts saved for that CIK. Only Apple (CIK 320193) is saved so far.")
 
 
+@mcp.tool()
+def licence_status() -> dict[str, Any]:
+    """Licence record per source family: whether its terms were read, and whether training and transfer are
+    allowed. 'unknown' means nobody has established it; it never means 'allowed'."""
+    return _answer("SELECT source, publisher, terms_read, training_allowed, transfer_allowed, note "
+                   "FROM explore.source_licence ORDER BY source", ())
+
+
+# One row per saved dataset: (table, date column, key column counted as 'instruments').
+_COVERAGE = [("nse_bhav", "trade_date", "symbol"), ("nse_delivery", "trade_date", "symbol"),
+             ("nse_index", "index_date", "index_name"), ("nse_fo", "trade_date", "symbol"),
+             ("yahoo_bar", "bar_date", "symbol"), ("mf_nav_hist", "nav_date", "scheme_code"),
+             ("amfi_nav", "nav_date", "scheme_code"), ("sec_filing", "filing_date", "cik"),
+             ("sec_fact", "filed", "cik")]
+
+
+@mcp.tool()
+def data_coverage() -> dict[str, Any]:
+    """What is actually saved: per dataset the row count, first and last date, number of distinct dates and
+    number of distinct instruments. Use it to see how thin the data is before trusting a range or a trend."""
+    parts = [f"SELECT '{t}' AS dataset, count(*) AS rows, min({d}) AS first_date, max({d}) AS last_date, "  # noqa: S608
+             f"count(DISTINCT {d}) AS distinct_dates, count(DISTINCT {k}) AS distinct_instruments "
+             f"FROM explore.{t}" for t, d, k in _COVERAGE]
+    return _answer(" UNION ALL ".join(parts) + " ORDER BY 1", ())
+
+
+
+def _ts(as_of: str) -> str:
+    """A date-only as_of means the end of that UTC day; a full timestamp is used as given."""
+    a = as_of.strip()
+    return f"{a} 23:59:59.999999+00" if len(a) == 10 else a
+
+
+@mcp.tool()
+def pit_resolve(query: str, as_of: str = "") -> dict[str, Any]:
+    """Map a ticker, ISIN or SEC CIK to instruments and issuers. With as_of (YYYY-MM-DD) only tickers whose
+    observed span covers that date are returned. Spans come from saved files, not from the exchange, and
+    in_current_listing = false means the name is in an old saved file but not in today's listing."""
+    return _answer(
+        "SELECT DISTINCT i.instrument_id, i.venue, tk.ticker, i.instrument_key, iss.legal_name, tk.valid_from, "
+        "tk.valid_to, tk.basis, i.in_current_listing, i.first_seen, i.last_seen "
+        "FROM pit.instrument i JOIN pit.issuer iss USING (issuer_id) JOIN pit.instrument_ticker tk USING (instrument_id) "
+        "WHERE (tk.ticker = upper(%s) OR i.instrument_key = upper(%s) OR EXISTS (SELECT 1 FROM pit.issuer_identifier x "
+        "WHERE x.issuer_id = i.issuer_id AND x.value = upper(%s))) AND (%s = '' OR "
+        "((tk.valid_from IS NULL OR tk.valid_from <= NULLIF(%s,'')::date) AND (tk.valid_to IS NULL OR tk.valid_to >= NULLIF(%s,'')::date))) "
+        "ORDER BY i.instrument_id LIMIT 20", (query, query, query, as_of, as_of, as_of),
+        "No instrument matches that ticker, ISIN or CIK for that date.")
+
+
+@mcp.tool()
+def pit_quote(symbol: str, as_of: str) -> dict[str, Any]:
+    """Latest open, high, low, close and volume for a ticker that were KNOWABLE at as_of. A date-only as_of
+    is the end of that UTC day; a timestamp such as 2026-12-08T12:00:00+00:00 is used as given. Each row shows
+    when the value became knowable and on what basis (an assumption for NSE files). Raw, not adjusted."""
+    return _answer(
+        "WITH inst AS (SELECT DISTINCT instrument_id FROM pit.instrument_ticker WHERE ticker = upper(%s)) "
+        "SELECT DISTINCT ON (i.instrument_id, o.field) i.instrument_id, o.field, o.value_num, o.unit, o.event_at, "
+        "o.knowable_at, o.knowable_basis, o.bias_flag, sd.file AS file FROM pit.obs_as_of(%s::timestamptz) o "
+        "JOIN inst i USING (instrument_id) JOIN pit.source_document sd ON sd.content_hash = o.source_document_hash "
+        "WHERE o.field IN ('open','high','low','close','volume') "
+        "ORDER BY i.instrument_id, o.field, o.event_at DESC, o.knowable_at DESC", (symbol, _ts(as_of)),
+        "Nothing for that ticker was knowable at that time. The first knowable price for any ticker is the "
+        "earliest saved day after its next-midnight cut-off.")
+
+
+@mcp.tool()
+def pit_fact(cik: int, concept: str, as_of: str, limit: int = 10) -> dict[str, Any]:
+    """Reported values of a us-gaap concept (e.g. Assets) for a CIK as they stood at as_of: only filings accepted
+    at or before that time, newest period first. supersedes_id points at the earlier value this one replaced
+    (a restatement is a new record, never an overwrite)."""
+    field = concept if ":" in concept else f"us-gaap:{concept}"
+    return _answer(
+        "SELECT o.observation_id, o.field, o.value_num, o.unit, o.event_at::date AS period_end, o.knowable_at, "
+        "o.knowable_basis, o.supersedes_id, sd.file AS file FROM pit.obs_as_of(%s::timestamptz) o "
+        "JOIN pit.source_document sd ON sd.content_hash = o.source_document_hash "
+        "WHERE o.instrument_id = (SELECT min(i.instrument_id) FROM pit.instrument i JOIN pit.issuer_identifier x "
+        "ON x.issuer_id = i.issuer_id AND x.scheme = 'CIK' AND x.value = %s::text WHERE i.venue = 'US') "
+        "AND o.field = %s ORDER BY o.event_at DESC, o.knowable_at DESC LIMIT %s", (_ts(as_of), str(cik), field, limit),
+        "No such fact was knowable for that CIK at that time. Only Apple (CIK 320193) has facts saved.")
+
+
+@mcp.tool()
+def pit_universe(as_of: str, universe: str = "nse_traded_eq", limit: int = 20) -> dict[str, Any]:
+    """The universe as of a date: the latest SAVED day on or before as_of and the names that traded on it,
+    including any not in today's listing. Saved days are sparse, so this is a snapshot, not a full history."""
+    d = as_of.strip()[:10]
+    out = _answer(
+        "WITH d AS (SELECT max(as_of) AS snap FROM pit.universe_member WHERE universe = %s AND as_of <= %s::date) "
+        "SELECT d.snap AS snapshot_date, count(u.instrument_id) AS members, "
+        "count(*) FILTER (WHERE NOT i.in_current_listing) AS not_in_current_listing FROM d "
+        "LEFT JOIN pit.universe_member u ON u.universe = %s AND u.as_of = d.snap "
+        "LEFT JOIN pit.instrument i ON i.instrument_id = u.instrument_id GROUP BY d.snap", (universe, d, universe))
+    snap = out["rows"][0]["snapshot_date"] if out["rows"] else None
+    if snap is None:
+        out["hint"] = "No saved day on or before that date. " + _saved_dates("nse_bhav", "trade_date")
+        return out
+    out["sample_members"] = _answer(
+        "SELECT i.instrument_id, tk.ticker, i.in_current_listing FROM pit.universe_member u "
+        "JOIN pit.instrument i USING (instrument_id) JOIN pit.instrument_ticker tk USING (instrument_id) "
+        "WHERE u.universe = %s AND u.as_of = %s::date AND (tk.valid_from IS NULL OR tk.valid_from <= u.as_of) "
+        "AND (tk.valid_to IS NULL OR tk.valid_to >= u.as_of) ORDER BY tk.ticker LIMIT %s",
+        (universe, snap, limit))["rows"]
+    return out
+
+
+@mcp.tool()
+def ca_list(symbol: str) -> dict[str, Any]:
+    """Corporate actions (splits, bonuses, dividends, mergers, delistings) saved for a ticker. Empty today:
+    no saved file carries them, so no price here is adjusted."""
+    return _answer(
+        "SELECT ca.kind, ca.ex_date, ca.ratio_num, ca.ratio_den, ca.amount, ca.knowable_at FROM pit.corporate_action ca "
+        "JOIN pit.instrument_ticker tk USING (instrument_id) WHERE tk.ticker = upper(%s) ORDER BY ca.ex_date",
+        (symbol,), "No corporate actions are saved for that ticker (none are saved for any ticker).")
+
+
+@mcp.tool()
+def pit_adjusted_series(symbol: str, as_of: str) -> dict[str, Any]:
+    """Close prices knowable at as_of, with a split/bonus adjustment computed by code from the corporate
+    actions knowable at as_of. With no saved actions the series is raw and the answer says so."""
+    with _conn() as c:
+        bars = c.execute(
+            "SELECT o.event_at::date AS d, o.value_num AS close FROM pit.obs_as_of(%s::timestamptz) o "
+            "WHERE o.field = 'close' AND o.instrument_id IN (SELECT instrument_id FROM pit.instrument_ticker "
+            "WHERE ticker = upper(%s)) ORDER BY o.event_at", (_ts(as_of), symbol)).fetchall()
+        acts = c.execute(
+            "SELECT ca.kind, ca.ex_date, ca.ratio_num, ca.ratio_den FROM pit.corporate_action ca "
+            "JOIN pit.instrument_ticker tk USING (instrument_id) WHERE tk.ticker = upper(%s) "
+            "AND ca.kind IN ('split','bonus') AND ca.knowable_at <= %s::timestamptz ORDER BY ca.ex_date",
+            (symbol, _ts(as_of))).fetchall()
+    rows = []
+    for b in bars:
+        f = Decimal(1)
+        for a in acts:
+            if a["ex_date"] > b["d"] and a["ratio_num"] and a["ratio_den"]:
+                f *= a["ratio_den"] / a["ratio_num"]
+        rows.append({"date": b["d"].isoformat(), "raw_close": format(b["close"], "f"),
+                     "factor": format(f, "f"), "adjusted_close": format((b["close"] * f).normalize(), "f")})
+    out: dict[str, Any] = {"count": len(rows), "rows": rows, "actions_applied": len(acts), "caveat": CAVEAT}
+    if not acts:
+        out["warning"] = "No corporate actions are saved, so adjusted_close equals raw_close. Not a true adjusted series."
+    if not rows:
+        out["hint"] = "No close was knowable for that ticker at that time."
+    return out
+
+
+@mcp.tool()
+def admission_report() -> dict[str, Any]:
+    """Result of each data admission test (dead names, final returns, timestamps, restatements, corporate actions,
+    identifiers, membership, cross-source, history depth, licence). A fail means the data must not be used for
+    validation or training yet; it may be used for exploration only."""
+    return _answer("SELECT test, dataset, status, detail FROM pit.admission_result ORDER BY test, dataset", ())
+
+
+@mcp.tool()
+def pit_leak_check(as_of: str) -> dict[str, Any]:
+    """Prove the as_of rule for one time: how many observations were knowable, how many were hidden because they
+    became knowable later, and how many rows a read at as_of returned with a later knowable_at (must be 0)."""
+    return _answer(
+        "SELECT count(*) FILTER (WHERE knowable_at <= %s::timestamptz) AS visible, "
+        "count(*) FILTER (WHERE knowable_at > %s::timestamptz) AS hidden_until_later, "
+        "(SELECT count(*) FROM pit.obs_as_of(%s::timestamptz) WHERE knowable_at > %s::timestamptz) AS leaked "
+        "FROM pit.observation", (_ts(as_of),) * 4)
+
+
+
+@mcp.tool()
+def pipeline_status(limit: int = 10) -> dict[str, Any]:
+    """The last pipeline runs (collect, load, checks) with their status, and how fresh the data is: the latest
+    NSE price day, Yahoo bar and SEC filing saved."""
+    out = _answer("SELECT run_id, step, status, detail, finished_at FROM ops.pipeline_run "
+                  "ORDER BY run_id DESC LIMIT %s", (limit,), "No pipeline run is logged yet (run: bash run.sh update).")
+    out["freshness"] = _answer(
+        "SELECT 'nse_prices' AS dataset, max(trade_date) AS latest FROM explore.nse_bhav UNION ALL "
+        "SELECT 'yahoo_bars', max(bar_date) FROM explore.yahoo_bar UNION ALL "
+        "SELECT 'sec_filings', max(filing_date) FROM explore.sec_filing UNION ALL "
+        "SELECT 'index_lists_fetched', max(fetched_at)::date FROM explore.source_file WHERE file LIKE 'nse/ind_nifty%%'", ())["rows"]
+    return out
+
+
 if __name__ == "__main__":
     mcp.run()

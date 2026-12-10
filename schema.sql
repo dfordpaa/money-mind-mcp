@@ -116,3 +116,45 @@ CREATE TABLE IF NOT EXISTS explore.nse_etf (
     face_value numeric, etf_underlying text,
     file text NOT NULL REFERENCES explore.source_file(file)
 );
+
+-- Licence record per source family (ADR-0006 H-7, RB-6). Nothing here is a legal opinion: a row says
+-- what was read and what is still unknown. Training must not use a source whose training_allowed is not 'yes'.
+CREATE TABLE IF NOT EXISTS explore.source_licence (
+    source           text PRIMARY KEY,   -- first path segment under data/raw
+    publisher        text NOT NULL,
+    terms_read       text NOT NULL,      -- 'no' | 'summary only' | 'yes'
+    training_allowed text NOT NULL,      -- 'unknown' | 'yes' | 'no'
+    transfer_allowed text NOT NULL,      -- 'unknown' | 'yes' | 'no'
+    note             text NOT NULL
+);
+INSERT INTO explore.source_licence VALUES
+ ('nse', 'NSE', 'summary only', 'unknown', 'unknown',
+  'Exchange data policy: internal use under a signed undertaking; derived data shared outside needs an agreement. Unresolved for model training (ADR-0006 first pass, search summary, not read at source).'),
+ ('sec', 'SEC EDGAR', 'summary only', 'unknown', 'unknown',
+  'Fair access: up to 10 requests a second, declare a user agent. Not a licence. Public filings (ADR-0006 first pass, search summary).'),
+ ('amfi', 'AMFI', 'no', 'unknown', 'unknown', 'Terms not read.'),
+ ('mfapi', 'mfapi.in', 'no', 'unknown', 'unknown', 'Third-party aggregator. Terms not read.'),
+ ('nasdaqtrader', 'Nasdaq Trader', 'no', 'unknown', 'unknown', 'Symbol directory. Terms not read.'),
+ ('yahoo', 'Yahoo Finance', 'no', 'unknown', 'unknown', 'Unofficial endpoint. Terms not read. Exploration only.')
+ON CONFLICT (source) DO NOTHING;
+
+-- Corporate actions and lists from the collectors (training project: terms not read; see source_licence).
+CREATE TABLE IF NOT EXISTS explore.yahoo_event (
+    symbol text NOT NULL, event_date date NOT NULL, kind text NOT NULL,      -- 'split' | 'dividend'
+    amount numeric, ratio_num numeric, ratio_den numeric,                     -- split: num new shares per den old
+    file text NOT NULL REFERENCES explore.source_file(file)
+);
+CREATE TABLE IF NOT EXISTS explore.nse_delisted (
+    symbol text NOT NULL, company text, delisted_on date, kind text,
+    file text NOT NULL REFERENCES explore.source_file(file)
+);
+CREATE TABLE IF NOT EXISTS explore.index_constituent (
+    index_name text NOT NULL, symbol text NOT NULL, isin text, company text, industry text,
+    file text NOT NULL REFERENCES explore.source_file(file)
+);
+
+-- Pipeline run log. Lives in `ops`, which a load never truncates, so history survives every rebuild.
+CREATE SCHEMA IF NOT EXISTS ops;
+CREATE TABLE IF NOT EXISTS ops.pipeline_run (
+    run_id bigserial PRIMARY KEY, step text NOT NULL, status text NOT NULL CHECK (status IN ('ok', 'failed')),
+    detail text, finished_at timestamptz NOT NULL DEFAULT now());

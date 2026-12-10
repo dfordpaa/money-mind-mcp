@@ -23,7 +23,7 @@ DATA = Path(os.environ.get("DATA_DIR", "/data"))
 TABLES = [
     "nse_bhav", "nse_listing", "nse_delivery", "nse_index", "us_listing", "sec_ticker",
     "sec_filing", "sec_fact", "sec_frame", "yahoo_bar", "amfi_nav", "mf_scheme", "mf_nav_hist", "nse_fo",
-    "nse_etf", "source_file",
+    "nse_etf", "yahoo_event", "nse_delisted", "index_constituent", "source_file",
 ]
 
 
@@ -190,6 +190,37 @@ def p_yahoo(path: Path, rel: str) -> tuple[str, list[str], list[tuple[Any, ...]]
                          "file"], out
 
 
+
+
+def p_yahoo_events(path: Path, rel: str) -> tuple[str, list[str], list[tuple[Any, ...]]]:
+    """Splits and dividends from a Yahoo chart file (events=div,splits). Empty for files without events."""
+    res = json.loads(path.read_text(encoding="utf-8"))["chart"]["result"][0]
+    sym = res["meta"]["symbol"]
+    off = timedelta(seconds=int(res["meta"].get("gmtoffset", 0)))
+    ev = res.get("events") or {}
+    out: list[tuple[Any, ...]] = []
+    for e in (ev.get("splits") or {}).values():
+        out.append((sym, (datetime.fromtimestamp(e["date"], tz=timezone.utc) + off).date(), "split", None,
+                    e["numerator"], e["denominator"], rel))
+    for e in (ev.get("dividends") or {}).values():
+        out.append((sym, (datetime.fromtimestamp(e["date"], tz=timezone.utc) + off).date(), "dividend",
+                    e["amount"], None, None, rel))
+    return "yahoo_event", ["symbol", "event_date", "kind", "amount", "ratio_num", "ratio_den", "file"], out
+
+
+def p_delisted(path: Path, rel: str) -> tuple[str, list[str], list[tuple[Any, ...]]]:
+    out = [(r["Symbol"], r["Company"], day(r["Delisted Date"], "%d-%b-%y"), r["Type of Delisting"], rel)
+           for r in read_csv(path) if r.get("Symbol")]
+    return "nse_delisted", ["symbol", "company", "delisted_on", "kind", "file"], out
+
+
+def p_constituents(path: Path, rel: str) -> tuple[str, list[str], list[tuple[Any, ...]]]:
+    name = re.sub(r"^ind_|list\.csv$", "", Path(rel).name)
+    out = [(name, r["Symbol"], r.get("ISIN Code") or None, r["Company Name"], r.get("Industry"), rel)
+           for r in read_csv(path) if r.get("Symbol")]
+    return "index_constituent", ["index_name", "symbol", "isin", "company", "industry", "file"], out
+
+
 def p_amfi(path: Path, rel: str) -> tuple[str, list[str], list[tuple[Any, ...]]]:
     """AMFI NAVAll.txt: category and fund-house header lines, then ';'-separated scheme lines."""
     amc = category = None
@@ -253,6 +284,7 @@ PLAN = [
     ("sec/companyfacts_*.json", p_facts), ("sec/frames_*.json", p_frame), ("yahoo/chart_*.json", p_yahoo),
     ("amfi/NAVAll.txt", p_amfi), ("mfapi/mf_*.json", p_mf_scheme), ("mfapi/mf_*.json", p_mf_hist),
     ("nse/BhavCopy_NSE_FO_*.csv.zip", p_fo), ("nse/eq_etfseclist.csv", p_etf),
+    ("yahoo/chart_*.json", p_yahoo_events), ("nse/delisted.csv", p_delisted), ("nse/ind_nifty*list.csv", p_constituents),
 ]
 
 
@@ -278,16 +310,17 @@ def main() -> None:
                 table, cols, rows = parser(path, rel)
                 stmt = sql.SQL("COPY {} ({}) FROM STDIN").format(
                     sql.Identifier("explore", table), sql.SQL(", ").join(map(sql.Identifier, cols)))
-                seen: set[tuple[Any, ...]] = set()
+                seen: set[int] = set()
                 with cur.copy(stmt) as cp:
                     for row in rows:
-                        key = row[:3] if table in ("nse_bhav", "nse_delivery", "yahoo_bar") else None
+                        key = hash(row[:3]) if table in ("nse_bhav", "nse_delivery", "yahoo_bar") else None
                         if key is not None:
                             if key in seen:
                                 continue
                             seen.add(key)
                         cp.write_row(row)
                 print(f"loaded {rel}: {len(rows)} rows -> {table}")
+        cur.execute((Path(__file__).parent / "pit.sql").read_text(encoding="utf-8"))
         pw = env["MM_PG_READER_PASSWORD"]
         cur.execute("DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'mm_reader') "
                     "THEN CREATE ROLE mm_reader LOGIN; END IF; END $$")
@@ -295,6 +328,20 @@ def main() -> None:
         cur.execute("ALTER ROLE mm_reader SET default_transaction_read_only = on")
         cur.execute("GRANT USAGE ON SCHEMA explore TO mm_reader")
         cur.execute("GRANT SELECT ON ALL TABLES IN SCHEMA explore TO mm_reader")
+        cur.execute("GRANT USAGE ON SCHEMA pit, registry TO mm_reader")
+        cur.execute("GRANT SELECT ON ALL TABLES IN SCHEMA pit, registry TO mm_reader")
+        cur.execute("GRANT USAGE ON SCHEMA ops TO mm_reader")
+        cur.execute("GRANT SELECT ON ALL TABLES IN SCHEMA ops TO mm_reader")
+        # A builder role for work on top of the core: it can read everything and write only in schema `build`.
+        cur.execute("DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'mm_builder') "
+                    "THEN CREATE ROLE mm_builder LOGIN; END IF; END $$")
+        if env.get("MM_PG_BUILDER_PASSWORD"):
+            cur.execute(sql.SQL("ALTER ROLE mm_builder PASSWORD {}").format(sql.Literal(env["MM_PG_BUILDER_PASSWORD"])))
+        cur.execute("CREATE SCHEMA IF NOT EXISTS build AUTHORIZATION mm_builder")
+        cur.execute("GRANT USAGE ON SCHEMA explore, pit, registry, ops TO mm_builder")
+        cur.execute("GRANT SELECT ON ALL TABLES IN SCHEMA explore, pit, registry, ops TO mm_builder")
+        cur.execute("GRANT USAGE ON SCHEMA build TO mm_reader")
+        cur.execute("ALTER DEFAULT PRIVILEGES FOR ROLE mm_builder IN SCHEMA build GRANT SELECT ON TABLES TO mm_reader")
         cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
         for t in TABLES:
             cur.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier("explore", t)))

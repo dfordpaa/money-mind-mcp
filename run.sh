@@ -4,6 +4,8 @@
 #   bash run.sh test      talk to the MCP server over stdio and print a few answers
 #   bash run.sh serve     the MCP server on stdio (this is what Claude launches)
 #   bash run.sh load      reload the tables from data/raw
+#   bash run.sh test-pit  checks on the point-in-time layer (as_of, insert-only, admission)
+#   bash run.sh collect ...  fetch public files (resumable);  update = collect daily + load + checks;  refresh = weekly re-fetch
 #   bash run.sh psql      a psql shell as the owner
 #   bash run.sh down      stop Postgres (data kept)    |   bash run.sh wipe   remove container, volume, network, image
 #
@@ -19,12 +21,12 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$HERE"
 RAW="${RAW_DIR:-$ROOT/data/raw}"   # saved public files; see README
-ENVF="$ROOT/.env"
-NET=mm-local; PG=mm-postgres; VOL=mm-local-pgdata; IMG=mm-local-data-mcp:1; PGIMG=postgres:17
+ENVF="${ENV_FILE:-$ROOT/.env}"
+NET=mm-local; PG=mm-postgres; VOL=mm-local-pgdata; IMG="${IMG:-mm-local-data-mcp:1}"; PGIMG=postgres:17
 
 secrets() {
   touch "$ENVF"
-  for v in MM_PG_ADMIN_PASSWORD MM_PG_READER_PASSWORD; do
+  for v in MM_PG_ADMIN_PASSWORD MM_PG_READER_PASSWORD MM_PG_BUILDER_PASSWORD; do
     grep -q "^${v}=" "$ENVF" || printf '%s=%s\n' "$v" "$(openssl rand -hex 20)" >> "$ENVF"
   done
   set -a; . "$ENVF"; set +a          # exported by name only; values are never printed
@@ -51,7 +53,7 @@ case "${1:-up}" in
     ;;
   load)
     secrets
-    docker run --rm --network $NET "${mounts[@]}" -e MM_PG_ADMIN_PASSWORD -e MM_PG_READER_PASSWORD \
+    docker run --rm --network $NET "${mounts[@]}" -e MM_PG_ADMIN_PASSWORD -e MM_PG_READER_PASSWORD -e MM_PG_BUILDER_PASSWORD \
       -e PGHOST=$PG -e PGDATABASE=mm_local $IMG python /app/loader.py
     ;;
   serve)
@@ -71,6 +73,27 @@ case "${1:-up}" in
       echo '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sec_facts","arguments":{"cik":320193,"concept":"Assets","limit":2}}}'
       sleep 6
     } | docker run -i --rm --network $NET "${mounts[@]}" "${client_env[@]}" $IMG
+    ;;
+  collect)   # fetch public files into data/raw (needs internet; resumable): bash run.sh collect nse-bhav --from 2018-01-01
+    shift
+    docker run --rm -v "$RAW:/data" -v "$HERE/collect:/collect:ro" python:3.12-slim python -u /collect/collect.py "$@"
+    ;;
+  update)    # daily pipeline: collect new files -> rebuild tables -> checks; every step is logged in ops.pipeline_run
+    secrets
+    logrun() { printf "INSERT INTO ops.pipeline_run(step,status,detail,finished_at) VALUES (:'s',:'t',:'d',now());\n" |
+      docker exec -i -e PGPASSWORD="$MM_PG_ADMIN_PASSWORD" $PG psql -U postgres -d mm_local -q -v s="$1" -v t="$2" -v d="$3" >/dev/null 2>&1 || true; }
+    for step in "collect daily" "load" "test-pit"; do
+      if out=$(bash "$0" ${step// / } 2>&1); then logrun "$step" ok "$(echo "$out" | tail -n 2 | tr '\n' ' ')"
+      else logrun "$step" failed "$(echo "$out" | tail -n 3 | tr '\n' ' ')"; echo "$out" | tail -n 20; exit 1; fi
+    done
+    echo "update finished"
+    ;;
+  refresh)   # weekly: re-fetch Yahoo history and SEC facts for tracked symbols, then rebuild
+    bash "$0" collect refresh && bash "$0" load && bash "$0" test-pit
+    ;;
+  test-pit)
+    secrets
+    docker run --rm --network $NET -v "$HERE/tests:/tests:ro" "${mounts[@]}" "${client_env[@]}" $IMG python /tests/test_pit.py
     ;;
   psql)  secrets; docker exec -it $PG psql -U postgres -d mm_local ;;
   down)  docker stop $PG ;;

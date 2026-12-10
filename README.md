@@ -2,7 +2,7 @@
 
 A read-only [MCP](https://modelcontextprotocol.io) server that answers questions about public market data
 saved as files on your own machine: NSE daily prices, indices, delivery, futures and options; AMFI mutual fund
-NAVs; SEC filings and facts; Nasdaq listings; a few Yahoo bars. It has 33 tools, including technical
+NAVs; SEC filings and facts; Nasdaq listings; a few Yahoo bars. It has 43 tools, including `licence_status` (per-source licence record) and `data_coverage` (what is actually saved), as well as technical
 indicators, put-call ratio and max pain, and fund return comparison. Numbers are computed by code from the
 saved files. Nothing is fetched at query time and nothing is filled from memory.
 
@@ -57,3 +57,16 @@ This repo holds no data. Put the files under `data/raw/` (or set `RAW_DIR`), in 
 | `manifest.tsv` (optional) | file, url, fetch time, HTTP code, hash | `list_sources` |
 
 Read each source's terms before you download or redistribute its files. Do not commit them.
+
+See [DOCUMENTATION.md](DOCUMENTATION.md) for the full guide: architecture, tools, connecting, the update pipeline and building on top.
+
+## Overrides
+
+`RAW_DIR` (saved files), `ENV_FILE` (secrets file) and `IMG` (image tag) can be set when running `run.sh`.
+
+## Point-in-time layer
+
+`pit.sql` builds, on every load, an insert-only `pit` schema (instruments, tickers, observations with two clocks,
+corporate actions, universes) and a `registry` schema. Tools that start `pit_` answer "as of" a date or time
+and never return a value that became knowable later. `admission_report` says which data requirements still
+fail; `ROADMAP.md` lists what each needs. `bash run.sh test-pit` runs the checks.
