@@ -56,7 +56,7 @@ check("supersedes links are valid", bad == 0, f"bad={bad}")
 
 # 5. Insert-only: the triggers exist, and the reader role cannot write.
 trg = one("SELECT count(*) AS n FROM pg_trigger WHERE tgname = 'no_change' AND NOT tgisinternal")["n"]
-check("insert-only triggers present", trg == 4, f"triggers={trg}")
+check("insert-only triggers present", trg == 6, f"triggers={trg}")
 try:
     with server._conn() as c:
         c.execute("UPDATE pit.observation SET value_num = 0")

@@ -23,7 +23,7 @@ DATA = Path(os.environ.get("DATA_DIR", "/data"))
 TABLES = [
     "nse_bhav", "nse_listing", "nse_delivery", "nse_index", "us_listing", "sec_ticker",
     "sec_filing", "sec_fact", "sec_frame", "yahoo_bar", "amfi_nav", "mf_scheme", "mf_nav_hist", "nse_fo",
-    "nse_etf", "yahoo_event", "nse_delisted", "index_constituent", "source_file",
+    "nse_etf", "yahoo_event", "nse_delisted", "index_constituent", "news_item", "source_file",
 ]
 
 
@@ -34,7 +34,14 @@ def num(value: str | None) -> str | None:
 
 def day(value: str | None, fmt: str) -> date | None:
     v = (value or "").strip()
-    return datetime.strptime(v, fmt).date() if v and v != "-" else None
+    if not v or v == "-":
+        return None
+    try:
+        return datetime.strptime(v, fmt).date()
+    except ValueError:
+        if "%Y" in fmt:   # some older NSE files write a two-digit year, e.g. 13-Jul-20
+            return datetime.strptime(v, fmt.replace("%Y", "%y")).date()
+        raise
 
 
 def stripped(rows: Iterable[dict[str, str]]) -> Iterator[dict[str, str]]:
@@ -43,7 +50,7 @@ def stripped(rows: Iterable[dict[str, str]]) -> Iterator[dict[str, str]]:
 
 
 def read_csv(path: Path, text: str | None = None) -> list[dict[str, str]]:
-    raw = text if text is not None else path.read_text(encoding="utf-8-sig")
+    raw = text if text is not None else path.read_bytes().decode("utf-8-sig", errors="replace")
     return list(stripped(csv.DictReader(io.StringIO(raw))))
 
 
@@ -221,6 +228,54 @@ def p_constituents(path: Path, rel: str) -> tuple[str, list[str], list[tuple[Any
     return "index_constituent", ["index_name", "symbol", "isin", "company", "industry", "file"], out
 
 
+
+
+def p_news(path: Path, rel: str) -> tuple[str, list[str], list[tuple[Any, ...]]]:
+    """Google News RSS snapshot named news/gn_<KEY>_<YYYYmmddTHHMMSSZ>.xml. Title keeps the publisher suffix removed."""
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    m = re.match(r"gn_(.+)_(\d{8}T\d{6}Z)\.xml$", path.name)
+    key = m.group(1).replace("_NS", ".NS") if m else path.stem
+    seen = datetime.strptime(m.group(2), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc) if m else None
+    out: list[tuple[Any, ...]] = []
+    try:
+        root = ET.fromstring(path.read_bytes())
+    except ET.ParseError:
+        return "news_item", ["query_key", "title", "link", "published_at", "publisher", "seen_at", "source", "file"], out
+    for it in root.iter("item"):
+        title = (it.findtext("title") or "").strip()
+        pub = it.findtext("source")
+        if pub and title.endswith(" - " + pub):
+            title = title[: -len(pub) - 3]
+        try:
+            when = parsedate_to_datetime(it.findtext("pubDate") or "")
+        except (TypeError, ValueError):
+            when = None
+        link = (it.findtext("link") or "").strip()
+        if title and link:
+            out.append((key, title, link, when, pub, seen, "google_news_rss", rel))
+    return "news_item", ["query_key", "title", "link", "published_at", "publisher", "seen_at", "source", "file"], out
+
+
+
+
+def p_news_yahoo(path: Path, rel: str) -> tuple[str, list[str], list[tuple[Any, ...]]]:
+    """Yahoo Finance search-news snapshot named news/yn_<KEY>_<YYYYmmddTHHMMSSZ>.json (unofficial, free)."""
+    m = re.match(r"yn_(.+)_(\d{8}T\d{6}Z)\.json$", path.name)
+    key = m.group(1).replace("_NS", ".NS") if m else path.stem
+    seen = datetime.strptime(m.group(2), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc) if m else None
+    out: list[tuple[Any, ...]] = []
+    try:
+        items = json.loads(path.read_text(encoding="utf-8")).get("news") or []
+    except (ValueError, OSError):
+        items = []
+    for it in items:
+        if it.get("title") and it.get("link") and it.get("providerPublishTime"):
+            out.append((key, it["title"], it["link"], datetime.fromtimestamp(it["providerPublishTime"], tz=timezone.utc),
+                        it.get("publisher"), seen, "yahoo_news", rel))
+    return "news_item", ["query_key", "title", "link", "published_at", "publisher", "seen_at", "source", "file"], out
+
+
 def p_amfi(path: Path, rel: str) -> tuple[str, list[str], list[tuple[Any, ...]]]:
     """AMFI NAVAll.txt: category and fund-house header lines, then ';'-separated scheme lines."""
     amc = category = None
@@ -284,11 +339,12 @@ PLAN = [
     ("sec/companyfacts_*.json", p_facts), ("sec/frames_*.json", p_frame), ("yahoo/chart_*.json", p_yahoo),
     ("amfi/NAVAll.txt", p_amfi), ("mfapi/mf_*.json", p_mf_scheme), ("mfapi/mf_*.json", p_mf_hist),
     ("nse/BhavCopy_NSE_FO_*.csv.zip", p_fo), ("nse/eq_etfseclist.csv", p_etf),
-    ("yahoo/chart_*.json", p_yahoo_events), ("nse/delisted.csv", p_delisted), ("nse/ind_nifty*list.csv", p_constituents),
+    ("news/gn_*.xml", p_news), ("news/yn_*.json", p_news_yahoo),     ("yahoo/chart_*.json", p_yahoo_events), ("nse/delisted.csv", p_delisted), ("nse/ind_nifty*list.csv", p_constituents),
 ]
 
 
 def main() -> None:
+    seen_all: dict[str, set[Any]] = {}
     env = os.environ
     conn = psycopg.connect(host=env.get("PGHOST", "mm-postgres"), dbname=env.get("PGDATABASE", "mm_local"),
                            user=env.get("PGUSER", "postgres"), password=env["MM_PG_ADMIN_PASSWORD"],
@@ -310,10 +366,10 @@ def main() -> None:
                 table, cols, rows = parser(path, rel)
                 stmt = sql.SQL("COPY {} ({}) FROM STDIN").format(
                     sql.Identifier("explore", table), sql.SQL(", ").join(map(sql.Identifier, cols)))
-                seen: set[int] = set()
+                seen: set[Any] = seen_all.setdefault(table, set())
                 with cur.copy(stmt) as cp:
                     for row in rows:
-                        key = hash(row[:3]) if table in ("nse_bhav", "nse_delivery", "yahoo_bar") else None
+                        key = hash(row[:3]) if table in ("nse_bhav", "nse_delivery", "yahoo_bar") else (row[0] if table == "sec_filing" else None)
                         if key is not None:
                             if key in seen:
                                 continue

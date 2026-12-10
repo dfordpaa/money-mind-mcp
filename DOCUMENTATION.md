@@ -10,7 +10,7 @@ Contents: [1 Overview](#1-overview) · [2 Architecture](#2-architecture) · [3 D
 [4 Point-in-time rules](#4-point-in-time-rules) · [5 Tools](#5-tools) · [6 Connect: Docker](#6-connect-docker-setup-default) ·
 [7 Connect: your own Postgres](#7-connect-your-own-postgres-install) · [8 Ingestion and update pipeline](#8-ingestion-and-update-pipeline) ·
 [9 Scheduling](#9-scheduling) · [10 Building on top of the core](#10-building-on-top-of-the-core-database) ·
-[11 Tests](#11-tests) · [12 Troubleshooting](#12-troubleshooting) · [13 Data policy and limits](#13-data-policy-and-limits) ·
+[10.1 News, filings, risk](#101-news-filings-and-the-downside-risk-measures) · [11 Tests](#11-tests) · [12 Troubleshooting](#12-troubleshooting) · [13 Data policy and limits](#13-data-policy-and-limits) ·
 [14 File map](#14-file-map)
 
 ---
@@ -19,8 +19,8 @@ Contents: [1 Overview](#1-overview) · [2 Architecture](#2-architecture) · [3 D
 
 | Question | Answer |
 |---|---|
-| What is it? | An MCP server (stdio) with about 44 read-only tools, a Postgres database behind it, collectors that download public files, and a loader that builds the tables. |
-| What data? | India: NSE daily prices (history), delivery, indices, futures and options, delisted names, Nifty index lists. US: Nasdaq listings, SEC filings and facts. Both: Yahoo daily bars with splits and dividends (unofficial). Funds: AMFI NAVs, mfapi.in history. |
+| What is it? | An MCP server (stdio) with about 49 read-only tools, a Postgres database behind it, collectors that download public files, and a loader that builds the tables. |
+| What data? | India: NSE daily prices (history), delivery, indices, futures and options, delisted names, Nifty index lists. US: Nasdaq listings, SEC filings and facts. Both: Yahoo daily bars with splits and dividends (unofficial). Funds: AMFI NAVs, mfapi.in history. News: Google News RSS and Yahoo Finance search-news headlines (from the first sweep onward). Filings: SEC filing records (form, 8-K items, acceptance time). |
 | What does a tool return? | Values exactly as stored, the saved file each came from (with hash and fetch time), and a caveat. Ratios and indicators are computed by code in the server, never by a model. |
 | What can it not do? | Write, run free SQL, or fetch anything at query time. If a date or company is not saved, the tool says what is saved. |
 | Why a database, not just files? | One place that answers "what could we have known on date X" for every source, with insert-only history and a pipeline log. |
@@ -93,6 +93,12 @@ Five schemas. The first four are rebuilt or fixed by the pipeline; `build` is yo
 | `universe_member` | `universe`, `as_of`, `instrument_id` | Names that traded on each saved day, dead ones included |
 | `index_membership` | `index_name`, `valid_from`, `basis` | Current lists only, valid from the fetch date |
 | `admission_result` | `test`, `dataset`, `status`, `detail` | Pass, partial, fail or not demonstrated, with the reason |
+| `document` | `kind` (`filing` or `news`), `source`, `title`, `url`, `published_at`, `knowable_at`, `instrument_id`, `link_basis`, `form`, `items` | A filing or headline, knowable at its own publication time (SEC acceptance time, feed `pubDate`). `link_basis` says how it was tied to a ticker (`cik`, or `search_query:<key>`: the headline matched a search, which is not proof it is about that company). Insert-only. |
+| `document_flag` | `document_id`, `flag`, `severity` | Deterministic flags a document triggered. Insert-only. |
+| `registry.flag_rule` | `flag`, `scope` (`sec_item` or `title`), `pattern`, `severity`, `note` | The fixed rules. Negative severity is adverse, positive favourable. Examples: 8-K items 1.03 (bankruptcy), 4.02 (non-reliance), 3.01 (delisting notice); headlines with probe, penalty, downgrade, profit warning, fraud, default. Change a rule by editing it in `pit.sql`; it is a new version of the policy, so treat results before and after as different. |
+
+`explore.news_item` holds every parsed headline from every sweep (a link can appear in many sweeps; the first sweep
+that saw it is kept as `first_seen_at` in `pit.document`).
 
 ## 4. Point-in-time rules
 
@@ -123,6 +129,7 @@ Every tool is read-only. Dates are `YYYY-MM-DD`.
 | US and SEC | `us_find`, `sec_company`, `sec_filings`, `sec_facts`, `sec_financials`, `sec_frame`, `yahoo_bars` |
 | Mutual funds | `mf_search`, `mf_nav`, `mf_history`, `mf_saved`, `mf_compare`, `mf_categories` |
 | Point in time | `pit_resolve`, `pit_quote`, `pit_fact`, `pit_universe`, `pit_adjusted_series`, `ca_list`, `pit_leak_check` |
+| News, filings, downside risk | `news_search`, `filings_list`, `risk_snapshot`, `risk_rank`, `risk_backtest` |
 
 Which tool for which question:
 
@@ -136,6 +143,10 @@ Which tool for which question:
 | What is this ticker or ISIN, and was it ever renamed? | `pit_resolve` |
 | Price history adjusted for splits known then? | `pit_adjusted_series` |
 | Did the pipeline run, and how fresh is the data? | `pipeline_status` |
+| What has been said about a company, and what did it file? | `news_search`, `filings_list` |
+| How risky does this stock look on date T (volatility, drawdown, tail loss, adverse news)? | `risk_snapshot` |
+| Which Nifty names look riskiest on date T? | `risk_rank` |
+| Does the price-only score line up with later falls? (diagnostic only) | `risk_backtest` |
 
 The older tools (`nse_*`, `ta_*`, `sec_*`, `mf_*`, `fo_*`) read the `explore` tables directly. They are fine for
 exploration but they are **not** as-of safe: use the `pit_*` tools when time matters.
@@ -209,7 +220,9 @@ flowchart LR
 | `bash run.sh collect nse-lists` | NSE delisted list and the Nifty 50/100/200/500/Next 50/Midcap 100/Smallcap 100 lists |
 | `bash run.sh collect yahoo --nifty500 --us` | Yahoo history with splits and dividends for Nifty 500 and 60 US large caps |
 | `bash run.sh collect sec --us` | SEC company facts and submissions for those 60 US companies |
-| `bash run.sh update` | **Daily job**: `collect daily` (last 7 days of NSE files, lists) → `load` → `test-pit`. Stops on the first failure. Logged in `ops.pipeline_run`. |
+| `bash run.sh collect news` | One sweep of Google News RSS and Yahoo search-news for the 60 US tickers and the Nifty 50. Saved as timestamped files under `news/`, never overwritten. |
+| `python collect.py live [--news-every 900 --sec-every 900]` | Loop (run inside the collector container) that repeats the news sweep, refreshes SEC filing lists and fetches the newest NSE files. Stop the container to end it. Run `bash run.sh load` afterwards to see the new rows. |
+| `bash run.sh update` | **Daily job**: `collect daily` (last 7 days of NSE files, lists) → `collect news` → `load` → `test-pit`. Stops on the first failure. Logged in `ops.pipeline_run`. |
 | `bash run.sh refresh` | **Weekly job**: re-fetch Yahoo and SEC for tracked symbols, plus the last 14 NSE days → `load` → `test-pit` |
 | `bash run.sh load` | Rebuild the tables from `data/raw` only |
 
@@ -312,9 +325,50 @@ WHERE i.venue = 'NSE';
 Raw closes are not adjusted: apply `pit.corporate_action` split factors (as `pit_adjusted_series` does) before
 computing returns across an ex-date.
 
+### 10.1 News, filings and the downside-risk measures
+
+What is collected and what is not:
+
+| Source | Collected | Not collected |
+|---|---|---|
+| SEC EDGAR | Filing record per company: form, 8-K item codes, acceptance time | Filing text (archive requests need a declared contact in the User-Agent) |
+| Google News RSS, Yahoo search-news | Recent headlines for 60 US tickers and the Nifty 50, from the first sweep onward | Anything older (feeds have no history), full article text |
+| NSE and BSE announcement feeds | Nothing: both refuse automated clients and were not worked around | Indian filings, results, board outcomes |
+| GDELT | Nothing: rate-limited (HTTP 429) | |
+
+How it flows: `collect news` writes timestamped files → the loader parses them into `explore.news_item` → `pit.sql`
+builds `pit.document` (each row knowable at its publication time) and applies `registry.flag_rule` to make
+`pit.document_flag`. Filings are flagged by 8-K item code; headlines by word patterns. A flag is a pattern match, not
+a judgement: "falls" in a headline is a market move, not a fundamental cause.
+
+`quant.py` holds pure functions (no model, no randomness, no network): annualised volatility (20 and 60 days),
+downside deviation, current and maximum drawdown over 252 days, historical 95% VaR and CVaR, worst 1-day and 5-day
+return, count of gap-downs over 5%, 60-day momentum, and a 0-100 score:
+
+| Component | Weight | Reaches full weight at |
+|---|---|---|
+| 60-day volatility | 25 | 60% a year |
+| Drawdown now | 25 | 50% |
+| CVaR 95% (1 day) | 20 | 8% |
+| Adverse flag load, last 90 days | 20 | 6 severity points |
+| Falling 60-day momentum | 10 | -30% |
+
+Bands: 60 and above `high`, 30 and above `elevated`, otherwise `lower`. The weights and caps are a starting policy
+(`quant.POLICY`, version `v1`): they were not fitted to data and not validated. The score describes how a stock has
+behaved and what has been reported. It is **not** a forecast or a recommendation.
+
+Rules the tools follow: only data knowable at `as_of` is used (the same `obs_as_of` rule as everything else); prices
+are split-adjusted from corporate actions known at `as_of`; `risk_backtest` uses the price-only score (events have no
+history), flags survivorship (current constituents), ignores costs, and counts as one trial, so a result there is not
+evidence of predictive power.
+
+Example calls: `risk_snapshot` with `symbol=RELIANCE, as_of=2026-12-09`; `risk_rank` with `index_name=nifty50`;
+`news_search` with `symbol=AAPL`; `filings_list` with `symbol=AAPL, form=8-K`.
+
 ## 11. Tests
 
 ```bash
+bash run.sh test-quant   # unit tests for quant.py, no database (15 checks)
 bash run.sh test-pit
 ```
 
@@ -347,6 +401,8 @@ applies before the ex-date and nothing is adjusted with an action not yet knowab
   `admission_report` still fails the licence test. Nothing marks a source as permitted that has not been read.
 - **Never commit** `data/`, `.env`, or a model trained on this data. `.gitignore` excludes them.
 - **Yahoo** is an unofficial endpoint and can change or disappear.
+- **News and filings.** Headlines come from free third-party feeds whose terms were not read; keep them private to
+  this project. NSE and BSE announcement endpoints block automated clients and are deliberately not bypassed.
 
 Known gaps (see [ROADMAP.md](ROADMAP.md)): NSE publication times are assumed; corporate actions exist only for the
 symbols collected from Yahoo and are not reconciled with a second source; index membership is the current list only;
@@ -357,7 +413,9 @@ futures and options and funds are saved-day snapshots and are outside the origin
 
 | Path | Role |
 |---|---|
-| `run.sh` | One entry point: `up`, `load`, `serve`, `test`, `test-pit`, `collect`, `update`, `refresh`, `psql`, `down`, `wipe` |
+| `run.sh` | One entry point: `up`, `load`, `serve`, `test`, `test-pit`, `test-quant`, `collect`, `update`, `refresh`, `psql`, `down`, `wipe` |
+| `quant.py` | Deterministic downside-risk measures and score (pure functions) |
+| `tests/test_quant.py` | Unit tests for `quant.py` |
 | `collect/collect.py` | Collectors (standard library only) |
 | `loader.py` | Parsers and loader for `explore`; runs `pit.sql`; creates roles and grants |
 | `schema.sql` | `explore` tables, `source_licence`, `ops.pipeline_run` |

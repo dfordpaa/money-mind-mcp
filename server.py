@@ -643,5 +643,233 @@ def pipeline_status(limit: int = 10) -> dict[str, Any]:
     return out
 
 
+
+# --- documents (news, filings) and deterministic downside-risk tools ----------------------------------------
+import bisect  # noqa: E402
+from datetime import timedelta  # noqa: E402
+
+import quant  # noqa: E402
+
+RISK_CAVEAT = ("Descriptive, deterministic measures from saved prices and flagged news and filings. Not a forecast, "
+               "not a recommendation, not performance. Weights are an unvalidated starting policy.")
+
+
+def _instruments(c: Any, symbol: str) -> list[int]:
+    """Instrument ids for a ticker that have saved closes, most history first."""
+    rows = c.execute(
+        "SELECT tk.instrument_id, count(*) AS n FROM pit.instrument_ticker tk JOIN pit.observation o "
+        "ON o.instrument_id = tk.instrument_id AND o.field = 'close' WHERE tk.ticker = upper(%s) "
+        "GROUP BY tk.instrument_id ORDER BY n DESC", (symbol,)).fetchall()
+    return [r["instrument_id"] for r in rows]
+
+
+def _adjusted_bars(c: Any, ids: list[int], t: str, lookback_days: int = 460) -> dict[int, list[quant.Bar]]:
+    """Ascending (date, adjusted close, volume) per instrument, using only what was knowable at t. Splits known at t
+    are applied by code: price factor = ratio_den / ratio_num for every split with ex_date after the bar."""
+    px = c.execute(
+        "SELECT o.instrument_id, o.event_at::date AS d, o.field, o.value_num FROM pit.obs_as_of(%s::timestamptz) o "
+        "WHERE o.instrument_id = ANY(%s) AND o.field IN ('close','volume') "
+        "AND o.event_at >= %s::timestamptz - make_interval(days => %s) ORDER BY o.instrument_id, o.event_at",
+        (t, ids, t, lookback_days)).fetchall()
+    acts = c.execute(
+        "SELECT instrument_id, ex_date, ratio_num, ratio_den FROM pit.corporate_action WHERE instrument_id = ANY(%s) "
+        "AND kind = 'split' AND ratio_num > 0 AND ratio_den > 0 AND knowable_at <= %s::timestamptz", (ids, t)).fetchall()
+    splits: dict[int, list[tuple[date, float]]] = {}
+    for a in acts:
+        splits.setdefault(a["instrument_id"], []).append((a["ex_date"], float(a["ratio_den"] / a["ratio_num"])))
+    closes: dict[tuple[int, date], float] = {}
+    vols: dict[tuple[int, date], float] = {}
+    for r in px:
+        (closes if r["field"] == "close" else vols)[(r["instrument_id"], r["d"])] = float(r["value_num"])
+    out: dict[int, list[quant.Bar]] = {}
+    for (iid, d), cl in sorted(closes.items()):
+        f = 1.0
+        for ex, fac in splits.get(iid, []):
+            if ex > d:
+                f *= fac
+        out.setdefault(iid, []).append((d, cl * f, vols.get((iid, d))))
+    return out
+
+
+def _flags(c: Any, ids: list[int], t: str, days: int) -> dict[int, list[tuple[date, int]]]:
+    rows = c.execute(
+        "SELECT d.instrument_id, d.knowable_at::date AS k, f.severity FROM pit.document d JOIN pit.document_flag f USING (document_id) "
+        "WHERE d.instrument_id = ANY(%s) AND d.knowable_at <= %s::timestamptz "
+        "AND d.knowable_at >= %s::timestamptz - make_interval(days => %s)", (ids, t, t, days)).fetchall()
+    out: dict[int, list[tuple[date, int]]] = {}
+    for r in rows:
+        out.setdefault(r["instrument_id"], []).append((r["k"], r["severity"]))
+    return out
+
+
+@mcp.tool()
+def risk_snapshot(symbol: str, as_of: str) -> dict[str, Any]:
+    """Deterministic downside-risk profile of a ticker as it stood at as_of: volatility, downside deviation, drawdown,
+    historical VaR/CVaR, worst day, gap-downs, momentum, average volume, the flagged adverse news and filings of the
+    last 90 days, and a 0-100 score built from fixed weights. Uses only what was knowable at as_of."""
+    t = _ts(as_of)
+    with _conn() as c:
+        ids = _instruments(c, symbol)
+        if not ids:
+            return {"error": "No saved prices for that ticker.", "caveat": RISK_CAVEAT}
+        iid = ids[0]
+        bars = _adjusted_bars(c, [iid], t).get(iid, [])
+        m = quant.metrics(bars)
+        if m is None:
+            return {"error": f"Only {len(bars)} bars knowable at that time; 61 are needed.", "caveat": RISK_CAVEAT}
+        fl = _flags(c, [iid], t, 90)
+        ev = quant.event_load(fl.get(iid, []), bars[-1][0])
+        docs = c.execute(
+            "SELECT d.kind, d.knowable_at, d.title, d.url, array_agg(f.flag ORDER BY f.flag) AS flags FROM pit.document d "
+            "JOIN pit.document_flag f USING (document_id) WHERE d.instrument_id = %s AND d.knowable_at <= %s::timestamptz "
+            "AND d.knowable_at >= %s::timestamptz - interval '90 days' AND f.severity < 0 "
+            "GROUP BY d.document_id ORDER BY d.knowable_at DESC LIMIT 10", (iid, t, t)).fetchall()
+    return {"symbol": symbol.upper(), "instrument_id": iid, "as_of": as_of, "metrics": m, "events_90d": ev,
+            "score": quant.score(m, ev["adverse"]),
+            "recent_adverse_documents": [{k: _plain(v) for k, v in d.items()} for d in docs],
+            "note": "Prices are split-adjusted from saved corporate actions where they exist (see ca_list).",
+            "caveat": RISK_CAVEAT}
+
+
+@mcp.tool()
+def risk_rank(as_of: str, index_name: str = "nifty500", limit: int = 20, lowest: bool = False) -> dict[str, Any]:
+    """Rank the current constituents of a saved Nifty list (nifty50, nifty100, nifty200, nifty500, niftynext50,
+    niftymidcap100, niftysmallcap100) by the deterministic downside-risk score at as_of, highest risk first
+    (lowest=true for the lowest). Constituents are the current list, so history carries survivorship."""
+    t = _ts(as_of)
+    with _conn() as c:
+        mem = c.execute(
+            "SELECT DISTINCT m.instrument_id, (SELECT tk.ticker FROM pit.instrument_ticker tk WHERE tk.instrument_id = m.instrument_id "
+            "ORDER BY tk.valid_to NULLS FIRST LIMIT 1) AS ticker FROM pit.index_membership m WHERE m.index_name = %s",
+            (index_name,)).fetchall()
+        if not mem:
+            return {"error": f"No saved list named {index_name}.", "caveat": RISK_CAVEAT}
+        ids = [m["instrument_id"] for m in mem]
+        bars = _adjusted_bars(c, ids, t)
+        fl = _flags(c, ids, t, 90)
+    rows = []
+    for m in mem:
+        b = bars.get(m["instrument_id"], [])
+        mt = quant.metrics(b)
+        if mt is None:
+            continue
+        ev = quant.event_load(fl.get(m["instrument_id"], []), b[-1][0])
+        s = quant.score(mt, ev["adverse"])
+        rows.append({"ticker": m["ticker"], "score": s["score"], "band": s["band"], "vol60": mt["vol60"],
+                     "drawdown_now": mt["drawdown_now"], "cvar95_1d": mt["cvar95_1d"], "momentum_60": mt["momentum_60"],
+                     "adverse_events_90d": ev["adverse"], "last_date": mt["last_date"]})
+    rows.sort(key=lambda r: r["score"], reverse=not lowest)
+    return {"as_of": as_of, "index": index_name, "scored": len(rows), "of": len(mem), "rows": rows[:limit],
+            "caveat": RISK_CAVEAT}
+
+
+@mcp.tool()
+def risk_backtest(index_name: str = "nifty500", start: str = "2019-01-01", horizon_days: int = 21,
+                  step_days: int = 21, top_n: int = 50) -> dict[str, Any]:
+    """Exploratory diagnostic, not evidence: at each step date score every current constituent with the PRICE-ONLY
+    score (news and filings have no history), then compare the top_n highest-risk names with the rest over the next
+    horizon_days: mean forward return, and the share that fell more than 10%. Known biases: survivorship (current
+    constituents), no costs, overlapping windows when step < horizon, and this run is itself one trial."""
+    t_end = "2100-01-01"
+    with _conn() as c:
+        ids = [r["instrument_id"] for r in c.execute(
+            "SELECT DISTINCT instrument_id FROM pit.index_membership WHERE index_name = %s", (index_name,)).fetchall()]
+        if not ids:
+            return {"error": f"No saved list named {index_name}."}
+        rows = c.execute("SELECT instrument_id, event_at::date AS d, knowable_at, field, value_num FROM pit.observation "
+                         "WHERE instrument_id = ANY(%s) AND field IN ('close','volume') ORDER BY instrument_id, event_at",
+                         (ids,)).fetchall()
+        acts = c.execute("SELECT instrument_id, ex_date, ratio_num, ratio_den FROM pit.corporate_action WHERE instrument_id = ANY(%s) "
+                         "AND kind = 'split' AND ratio_num > 0 AND ratio_den > 0", (ids,)).fetchall()
+    splits: dict[int, list[tuple[date, float]]] = {}
+    for a in acts:
+        splits.setdefault(a["instrument_id"], []).append((a["ex_date"], float(a["ratio_den"] / a["ratio_num"])))
+    series: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        s = series.setdefault(r["instrument_id"], {"d": [], "raw": [], "vol": {}, "k": []})
+        if r["field"] == "close":
+            s["d"].append(r["d"]); s["raw"].append(float(r["value_num"])); s["k"].append(r["knowable_at"])
+        else:
+            s["vol"][r["d"]] = float(r["value_num"])
+
+    def adj(iid: int, i: int, upto: date) -> float:
+        f = 1.0
+        for ex, fac in splits.get(iid, []):
+            if series[iid]["d"][i] < ex <= upto:
+                f *= fac
+        return series[iid]["raw"][i] * f
+
+    first = date.fromisoformat(start)
+    last_bar = max((s["d"][-1] for s in series.values() if s["d"]), default=first)
+    t0 = first
+    results = []
+    while t0 + timedelta(days=horizon_days) <= last_bar:
+        t = date.fromordinal(t0.toordinal())
+        t_ts = f"{t.isoformat()} 23:59:59+00"
+        scored = []
+        for iid, s in series.items():
+            n = bisect.bisect_right(s["d"], t)                       # bars with event date <= t
+            while n > 0 and s["k"][n - 1].isoformat() > t_ts.replace(" ", "T"):   # not yet knowable at t
+                n -= 1
+            if n < 100:
+                continue
+            lo = max(0, n - 260)
+            bars = [(s["d"][i], adj(iid, i, t), s["vol"].get(s["d"][i])) for i in range(lo, n)]
+            m = quant.metrics(bars)
+            j = bisect.bisect_left(s["d"], t + timedelta(days=horizon_days))
+            if m is None or j >= len(s["d"]) or j < n:
+                continue
+            end = s["d"][j]
+            p0, p1 = adj(iid, n - 1, end), adj(iid, j, end)
+            if p0 > 0:
+                scored.append((quant.score(m, None)["score"], p1 / p0 - 1.0))
+        if len(scored) >= top_n * 2:
+            scored.sort(key=lambda x: -x[0])
+            top, rest = scored[:top_n], scored[top_n:]
+            results.append((t, sum(x[1] for x in top) / len(top), sum(x[1] for x in rest) / len(rest),
+                            sum(1 for x in top if x[1] < -0.10) / len(top), sum(1 for x in rest if x[1] < -0.10) / len(rest)))
+        t0 += timedelta(days=step_days)
+    if not results:
+        return {"error": "Not enough saved history for that start date and horizon.", "caveat": RISK_CAVEAT}
+    n = len(results)
+    mean = lambda i: sum(r[i] for r in results) / n  # noqa: E731
+    return {"index": index_name, "dates": n, "first": results[0][0].isoformat(), "last": results[-1][0].isoformat(),
+            "horizon_days": horizon_days, "top_n": top_n, "score": "price-only (events excluded)",
+            "mean_fwd_return_top_risk": round(mean(1), 4), "mean_fwd_return_rest": round(mean(2), 4),
+            "share_fell_10pct_top_risk": round(mean(3), 4), "share_fell_10pct_rest": round(mean(4), 4),
+            "dates_top_risk_underperformed": sum(1 for r in results if r[1] < r[2]),
+            "caveats": ["survivorship: only names in today's list", "no costs", "overlapping windows if step < horizon",
+                        "this run is one trial of one scoring policy; a result here is not evidence of predictive power",
+                        "NSE closes are knowable from the next IST midnight by assumption"]}
+
+
+@mcp.tool()
+def news_search(query: str = "", symbol: str = "", as_of: str = "2100-01-01", limit: int = 20) -> dict[str, Any]:
+    """Headlines saved from the news feeds, newest first, that were published at or before as_of. Filter by words in
+    the title and/or a ticker. Each row shows its source, publisher link and the deterministic flags it triggered.
+    Only headlines since collection began exist (feeds do not give history)."""
+    return _answer(
+        "SELECT d.knowable_at AS published_at, d.title, d.source, d.link_basis, d.url, "
+        "coalesce((SELECT array_agg(f.flag ORDER BY f.flag) FROM pit.document_flag f WHERE f.document_id = d.document_id), '{}') AS flags "
+        "FROM pit.document d WHERE d.kind = 'news' AND d.knowable_at <= %s::timestamptz "
+        "AND (%s = '' OR d.title ILIKE '%%' || %s || '%%') AND (%s = '' OR d.instrument_id IN "
+        "(SELECT instrument_id FROM pit.instrument_ticker WHERE ticker = upper(regexp_replace(%s, '\\.NS$', '')))) "
+        "ORDER BY d.knowable_at DESC LIMIT %s", (_ts(as_of), query, query, symbol, symbol, limit),
+        "No saved headline matches. Run a news sweep (bash run.sh collect news) and reload.")
+
+
+@mcp.tool()
+def filings_list(symbol: str = "", form: str = "", as_of: str = "2100-01-01", limit: int = 20) -> dict[str, Any]:
+    """SEC filings saved for a US ticker (form, 8-K item codes, acceptance time) that were public at as_of, newest
+    first, with their flags. Only the filing record is saved, not the filing text. Indian filings are not collected."""
+    return _answer(
+        "SELECT d.knowable_at AS accepted_at, d.form, d.items, d.url, "
+        "coalesce((SELECT array_agg(f.flag ORDER BY f.flag) FROM pit.document_flag f WHERE f.document_id = d.document_id), '{}') AS flags "
+        "FROM pit.document d WHERE d.kind = 'filing' AND d.knowable_at <= %s::timestamptz "
+        "AND d.instrument_id IN (SELECT instrument_id FROM pit.instrument_ticker WHERE ticker = upper(%s)) "
+        "AND (%s = '' OR d.form = %s) ORDER BY d.knowable_at DESC LIMIT %s", (_ts(as_of), symbol, form, form, limit),
+        "No saved filings for that ticker. Only the collected US companies have filing lists.")
+
+
 if __name__ == "__main__":
     mcp.run()

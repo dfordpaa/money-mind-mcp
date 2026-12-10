@@ -212,10 +212,74 @@ SELECT 'nse_traded_eq', b.trade_date, i.instrument_id
 FROM explore.nse_bhav b JOIN pit.instrument i ON i.venue = 'NSE' AND i.instrument_key = coalesce(b.isin, 'SYM:' || b.symbol)
 WHERE b.series = 'EQ' ON CONFLICT DO NOTHING;
 
+-- Documents: filings and news, each knowable at its own publication time (SEC acceptance time, feed pubDate).
+CREATE TABLE pit.document (
+    document_id bigint PRIMARY KEY, kind text NOT NULL CHECK (kind IN ('filing', 'news')), source text NOT NULL,
+    title text NOT NULL, url text, published_at timestamptz NOT NULL, knowable_at timestamptz NOT NULL,
+    instrument_id bigint REFERENCES pit.instrument, link_basis text NOT NULL,
+    form text, items text,                 -- filings: SEC form and 8-K item codes
+    source_document_hash text REFERENCES pit.source_document, first_seen_at timestamptz);
+INSERT INTO pit.document
+SELECT row_number() OVER (ORDER BY f.accepted_at, f.accession), 'filing', 'sec_edgar',
+       f.form || coalesce(' items ' || f.items, ''),
+       'https://www.sec.gov/Archives/edgar/data/' || f.cik || '/' || replace(f.accession, '-', '') || '/' || coalesce(f.primary_doc, ''),
+       f.accepted_at, f.accepted_at, m.instrument_id, 'cik', f.form, f.items, sd.content_hash, NULL
+FROM explore.sec_filing f
+JOIN LATERAL (SELECT min(i2.instrument_id) AS instrument_id FROM pit.instrument i2
+              JOIN pit.issuer_identifier x ON x.issuer_id = i2.issuer_id AND x.scheme = 'CIK' AND x.value = f.cik::text
+              WHERE i2.venue = 'US') m ON m.instrument_id IS NOT NULL
+JOIN pit.source_document sd ON sd.file = f.file
+WHERE f.accepted_at IS NOT NULL;
+INSERT INTO pit.document
+SELECT (SELECT coalesce(max(document_id), 0) FROM pit.document) + row_number() OVER (ORDER BY n.published_at, n.link, n.query_key),
+       'news', n.source, n.title, n.link, n.published_at, n.published_at, m.instrument_id,
+       'search_query:' || n.query_key, NULL, NULL, sd.content_hash, n.first_seen
+FROM (SELECT DISTINCT ON (query_key, link) query_key, title, link, published_at, file, source,
+             min(seen_at) OVER (PARTITION BY query_key, link) AS first_seen
+      FROM explore.news_item WHERE published_at IS NOT NULL ORDER BY query_key, link, seen_at) n
+JOIN LATERAL (SELECT i2.instrument_id FROM pit.instrument i2 JOIN pit.instrument_ticker tk USING (instrument_id)
+              WHERE tk.ticker = regexp_replace(upper(n.query_key), '\.NS$', '')
+                AND i2.venue = CASE WHEN n.query_key ~ '\.NS$' THEN 'NSE' ELSE 'US' END AND i2.in_current_listing
+              ORDER BY i2.instrument_id LIMIT 1) m ON true
+JOIN pit.source_document sd ON sd.file = n.file;
+CREATE INDEX document_lookup ON pit.document (instrument_id, knowable_at);
+
+-- Deterministic flag rules. A rule is a pattern with a severity (negative = adverse). Changing one is a new version.
+CREATE TABLE registry.flag_rule (
+    flag text PRIMARY KEY, scope text NOT NULL CHECK (scope IN ('sec_item', 'title')),
+    pattern text NOT NULL, severity int NOT NULL, note text NOT NULL);
+INSERT INTO registry.flag_rule VALUES
+ ('bankruptcy',              'sec_item', '(^|,)1\.03(,|$)', -3, '8-K item 1.03 bankruptcy or receivership'),
+ ('non_reliance_financials', 'sec_item', '(^|,)4\.02(,|$)', -3, '8-K item 4.02 financials should no longer be relied on'),
+ ('delisting_notice',        'sec_item', '(^|,)3\.01(,|$)', -3, '8-K item 3.01 delisting or listing-standard notice'),
+ ('debt_acceleration',       'sec_item', '(^|,)2\.04(,|$)', -2, '8-K item 2.04 triggering event accelerates an obligation'),
+ ('material_impairment',     'sec_item', '(^|,)2\.06(,|$)', -2, '8-K item 2.06 material impairment'),
+ ('exit_costs',              'sec_item', '(^|,)2\.05(,|$)', -1, '8-K item 2.05 exit or disposal costs'),
+ ('auditor_change',          'sec_item', '(^|,)4\.01(,|$)', -1, '8-K item 4.01 change of auditor'),
+ ('officer_director_change', 'sec_item', '(^|,)5\.02(,|$)', -1, '8-K item 5.02 officer or director change (appointments included)'),
+ ('fraud_default_insolvency','title', '\m(fraud|insolvency|bankruptcy|bankrupt|default|defaults|defaulted|delisting|delisted|scam|embezzlement)\M', -3, 'headline: fraud, default, insolvency, delisting'),
+ ('investigation_penalty',   'title', '\m(probe|investigation|investigating|subpoena|raid|raids|lawsuit|sued|penalty|fined|recall|violation)\M', -2, 'headline: probe, lawsuit, penalty, recall'),
+ ('downgrade_warning',       'title', '\m(downgrade|downgrades|downgraded)\M|\mprofit warning\M|\mgoing concern\M|\mcuts? (guidance|forecast|outlook|target)\M', -2, 'headline: downgrade, profit warning, guidance cut'),
+ ('workforce_cuts',          'title', '\m(layoffs?|job cuts|resigns?|resignation|steps down)\M', -1, 'headline: layoffs, resignation'),
+ ('price_fall',              'title', '\m(plunges?|plunged|tumbles?|tumbled|slumps?|slumped|crash\w*|sinks?|sank|falls?|fell|drops?|dropped|declines?|declined|slides?)\M', -1, 'headline describes a price fall (a market move, not a fundamental)'),
+ ('miss_weak',               'title', '\m(misses|missed|weak|disappointing|disappoints|slowdown)\M', -1, 'headline: miss, weak, slowdown'),
+ ('upgrade_beat',            'title', '\m(upgrade|upgrades|upgraded|beats|beat)\M|\mrecord (profit|revenue|high|earnings)\M|\mraises? (guidance|forecast|outlook)\M', 1, 'headline: upgrade, beat, record'),
+ ('buyback_dividend',        'title', '\m(buyback|dividend|bonus issue)\M', 1, 'headline: buyback, dividend, bonus'),
+ ('rally',                   'title', '\m(surges?|surged|rallies|rallied|soars?|soared|jumps?|jumped|climbs?)\M', 1, 'headline describes a price rise');
+CREATE TABLE pit.document_flag (
+    document_id bigint NOT NULL REFERENCES pit.document, flag text NOT NULL REFERENCES registry.flag_rule,
+    severity int NOT NULL, PRIMARY KEY (document_id, flag));
+INSERT INTO pit.document_flag
+SELECT d.document_id, r.flag, r.severity FROM pit.document d
+JOIN registry.flag_rule r ON (r.scope = 'sec_item' AND d.kind = 'filing' AND d.items ~ r.pattern)
+                          OR (r.scope = 'title' AND d.kind = 'news' AND d.title ~* r.pattern);
+
 CREATE TRIGGER no_change BEFORE UPDATE OR DELETE ON pit.observation FOR EACH ROW EXECUTE FUNCTION pit.refuse_change();
 CREATE TRIGGER no_change BEFORE UPDATE OR DELETE ON pit.source_document FOR EACH ROW EXECUTE FUNCTION pit.refuse_change();
 CREATE TRIGGER no_change BEFORE UPDATE OR DELETE ON pit.corporate_action FOR EACH ROW EXECUTE FUNCTION pit.refuse_change();
 CREATE TRIGGER no_change BEFORE UPDATE OR DELETE ON pit.universe_member FOR EACH ROW EXECUTE FUNCTION pit.refuse_change();
+CREATE TRIGGER no_change BEFORE UPDATE OR DELETE ON pit.document FOR EACH ROW EXECUTE FUNCTION pit.refuse_change();
+CREATE TRIGGER no_change BEFORE UPDATE OR DELETE ON pit.document_flag FOR EACH ROW EXECUTE FUNCTION pit.refuse_change();
 
 -- The one way to read observations: nothing knowable after t is returned (E-33).
 CREATE FUNCTION pit.obs_as_of(t timestamptz) RETURNS SETOF pit.observation LANGUAGE sql STABLE AS
@@ -295,3 +359,14 @@ INSERT INTO pit.admission_result
 SELECT 'licence', 'all_sources', CASE WHEN n = 0 THEN 'pass' ELSE 'fail' END,
        n || ' of ' || t || ' source families have no recorded permission to train on them (RB-6). Owner override for this training project is noted in README; the record stays honest.'
 FROM (SELECT count(*) FILTER (WHERE training_allowed <> 'yes') AS n, count(*) AS t FROM explore.source_licence) x;
+INSERT INTO pit.admission_result
+SELECT 'news_history', 'news_feeds', CASE WHEN n = 0 THEN 'fail' ELSE 'partial' END,
+       n || ' headlines from ' || coalesce(lo::date::text, 'n/a') || '. A feed shows only recent items, so there is no history before the first sweep; the record grows from now.'
+FROM (SELECT count(*) AS n, min(published_at) AS lo FROM pit.document WHERE kind = 'news') x;
+INSERT INTO pit.admission_result
+SELECT 'filing_text', 'sec_edgar', CASE WHEN n = 0 THEN 'fail' ELSE 'partial' END,
+       n || ' filings with form, 8-K items and acceptance time. Filing bodies are not collected: SEC archive requests need a declared contact in the User-Agent.'
+FROM (SELECT count(*) AS n FROM pit.document WHERE kind = 'filing') x;
+INSERT INTO pit.admission_result
+VALUES ('india_filings', 'nse_bse', 'fail',
+        'NSE and BSE announcement feeds refuse automated clients and are not collected. Indian filings and results are missing.');

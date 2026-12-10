@@ -82,7 +82,7 @@ case "${1:-up}" in
     secrets
     logrun() { printf "INSERT INTO ops.pipeline_run(step,status,detail,finished_at) VALUES (:'s',:'t',:'d',now());\n" |
       docker exec -i -e PGPASSWORD="$MM_PG_ADMIN_PASSWORD" $PG psql -U postgres -d mm_local -q -v s="$1" -v t="$2" -v d="$3" >/dev/null 2>&1 || true; }
-    for step in "collect daily" "load" "test-pit"; do
+    for step in "collect daily" "collect news" "load" "test-pit"; do
       if out=$(bash "$0" ${step// / } 2>&1); then logrun "$step" ok "$(echo "$out" | tail -n 2 | tr '\n' ' ')"
       else logrun "$step" failed "$(echo "$out" | tail -n 3 | tr '\n' ' ')"; echo "$out" | tail -n 20; exit 1; fi
     done
@@ -90,6 +90,9 @@ case "${1:-up}" in
     ;;
   refresh)   # weekly: re-fetch Yahoo history and SEC facts for tracked symbols, then rebuild
     bash "$0" collect refresh && bash "$0" load && bash "$0" test-pit
+    ;;
+  test-quant)
+    docker run --rm -v "$HERE/tests:/tests:ro" $IMG python /tests/test_quant.py
     ;;
   test-pit)
     secrets

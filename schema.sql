@@ -158,3 +158,11 @@ CREATE SCHEMA IF NOT EXISTS ops;
 CREATE TABLE IF NOT EXISTS ops.pipeline_run (
     run_id bigserial PRIMARY KEY, step text NOT NULL, status text NOT NULL CHECK (status IN ('ok', 'failed')),
     detail text, finished_at timestamptz NOT NULL DEFAULT now());
+
+-- Headlines from news feeds. Every sweep is a timestamped file; the same link can appear in many sweeps.
+CREATE TABLE IF NOT EXISTS explore.news_item (
+    query_key text NOT NULL, title text NOT NULL, link text NOT NULL, published_at timestamptz,
+    publisher text, seen_at timestamptz, source text NOT NULL DEFAULT 'google_news_rss',
+    file text NOT NULL REFERENCES explore.source_file(file)
+);
+CREATE INDEX IF NOT EXISTS news_item_key ON explore.news_item (query_key, published_at);
