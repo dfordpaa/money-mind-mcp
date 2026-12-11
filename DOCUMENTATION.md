@@ -537,7 +537,7 @@ if any check fails.
 Known gaps (see [ROADMAP.md](ROADMAP.md)): NSE publication times are assumed; corporate actions exist only for the
 symbols collected from Yahoo and are not reconciled with a second source (the cross-source test once compared raw NSE closes with
 split-adjusted Yahoo closes and failed on split days; it now compares split-adjusted NSE closes, and reports the raw agreement
-alongside. Dividend and rights-issue adjustments are still not compared); index membership is the current list only, so
+alongside. Dividend and rights-issue adjustments are still not compared. About 3.5% of days still disagree: in the one case traced (TRENT, 3:2 bonus in 2026) Yahoo's own closes were not adjusted for a bonus it lists, so the saved NSE adjustment was the correct one. Bonus, rights and demerger actions cannot be collected, because NSE and BSE refuse automated clients); index membership is the current list only, so
 history carries survivorship; one company can appear as two instruments when its ISIN changed; SEC facts exist only for
 the companies collected; no supply-chain data and one sector per company until you add sourced rows; futures and options
 and funds are saved-day snapshots and are outside the original project scope.

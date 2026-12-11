@@ -347,7 +347,8 @@ SELECT 'cross_source', 'nse_vs_yahoo',
        CASE WHEN n = 0 THEN 'not_demonstrated' WHEN ok::numeric / n >= 0.99 AND n >= 1000 THEN 'pass'
             WHEN ok::numeric / n >= 0.99 THEN 'partial' ELSE 'fail' END,
        n || ' matching closes compared (NSE close split-adjusted by code, Yahoo close as Yahoo adjusts it); ' || ok
-       || ' agree within 0.5%. Raw NSE closes agree on ' || raw_ok || ' (the rest are split days). Dividend and rights-issue adjustments are not compared.'
+       || ' agree within 0.5%. Raw NSE closes agree on ' || raw_ok || '; split adjustment closes that gap. '
+       || (n - ok) || ' days still disagree. One traced case is a Yahoo close not adjusted for a recent bonus it lists (TRENT 3:2, 2026), rights and demerger adjustments are suspected and not traced, and no source of bonus, rights or demerger actions is reachable (NSE and BSE refuse automated clients).'
 FROM (SELECT count(*) AS n,
              count(*) FILTER (WHERE abs(a.value_num * coalesce(f.fac, 1) - b.value_num) / (a.value_num * coalesce(f.fac, 1)) <= 0.005) AS ok,
              count(*) FILTER (WHERE abs(a.value_num - b.value_num) / a.value_num <= 0.005) AS raw_ok
