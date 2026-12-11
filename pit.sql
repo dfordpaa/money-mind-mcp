@@ -346,9 +346,15 @@ INSERT INTO pit.admission_result
 SELECT 'cross_source', 'nse_vs_yahoo',
        CASE WHEN n = 0 THEN 'not_demonstrated' WHEN ok::numeric / n >= 0.99 AND n >= 1000 THEN 'pass'
             WHEN ok::numeric / n >= 0.99 THEN 'partial' ELSE 'fail' END,
-       n || ' matching closes compared; ' || ok || ' agree within 0.5%.'
-FROM (SELECT count(*) AS n, count(*) FILTER (WHERE abs(a.value_num - b.value_num) / a.value_num <= 0.005) AS ok
+       n || ' matching closes compared (NSE close split-adjusted by code, Yahoo close as Yahoo adjusts it); ' || ok
+       || ' agree within 0.5%. Raw NSE closes agree on ' || raw_ok || ' (the rest are split days). Dividend and rights-issue adjustments are not compared.'
+FROM (SELECT count(*) AS n,
+             count(*) FILTER (WHERE abs(a.value_num * coalesce(f.fac, 1) - b.value_num) / (a.value_num * coalesce(f.fac, 1)) <= 0.005) AS ok,
+             count(*) FILTER (WHERE abs(a.value_num - b.value_num) / a.value_num <= 0.005) AS raw_ok
       FROM pit.observation a JOIN pit.observation b ON b.instrument_id = a.instrument_id AND b.event_at = a.event_at
+      LEFT JOIN LATERAL (SELECT exp(sum(ln(ca.ratio_den / ca.ratio_num))) AS fac FROM pit.corporate_action ca
+                         WHERE ca.instrument_id = a.instrument_id AND ca.kind = 'split' AND ca.ratio_num > 0 AND ca.ratio_den > 0
+                           AND ca.ex_date > a.event_at::date) f ON true
       WHERE a.field = 'close' AND b.field = 'yahoo_close') x;
 INSERT INTO pit.admission_result
 SELECT 'history_depth', 'nse_prices', CASE WHEN n >= 250 THEN 'pass' ELSE 'fail' END,

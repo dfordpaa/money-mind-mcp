@@ -214,6 +214,11 @@ Bands: 60 and above `high`, 30 and above `elevated`, otherwise `lower`. The weig
 behaved and what has been reported. It is **not** a forecast or a recommendation.
 
 - `risk_snapshot` profiles one ticker at `as_of`, with the recent adverse headlines and filings behind its event load.
+  `events_90d` keeps two figures apart: `adverse_severity` (the weighted sum that feeds the score) and `adverse_count` (how many
+  flags). `covered: false` means no news or filing for the name existed yet at `as_of`; the events part is then left out and the
+  score is rescaled, so a missing record is never scored as good news. `price_source` says whether bars came from NSE or Yahoo
+  (Yahoo bars carry no volume here, so `avg_volume_20` is null for them). `risk_rank` and `watchlist_score` report the same
+  `adverse_count_90d`, `adverse_severity_90d` and `events_used`.
 - `risk_rank` ranks the current members of a saved Nifty list. Constituents are today's list, so history carries survivorship.
 - `risk_backtest` is a diagnostic: it compares the highest-scoring names with the rest over the next 21 days using the
   price-only score (news has no history). It ignores costs, counts as one trial, and is **not** evidence of predictive power.
@@ -505,6 +510,9 @@ if any check fails.
 | A date returns nothing | It is not saved. Use `data_coverage` or the tool's hint, then `bash run.sh collect nse-bhav --from <date>`. |
 | `pit_quote` hides today's close | By design: the close is assumed knowable at the next IST midnight. Pass a later `as_of`. |
 | `risk_snapshot` says "Only N bars knowable" | The ticker has under 61 saved daily bars at that time. Check the Yahoo file is daily (`"dataGranularity":"1d"`); refetch with `collect yahoo`. |
+| `as_of` or `depth` is refused | `as_of` must be `YYYY-MM-DD` or an ISO timestamp with a timezone; `graph_company` depth must be 1, 2 or 3. Nothing is clamped or guessed. |
+| A ticker has several instruments | A split can change an ISIN, so `pit_quote` and `pit_adjusted_series` read every ISIN instrument for the ticker. An instrument known only by symbol in an old price file (such as the 2010-01-04 row) is set aside and listed as `symbol_only_instruments_not_used`. The risk tools read the one instrument with the most saved closes. |
+| `news_search` with a symbol | A headline tied to a name only by the collector's search query must also mention the ticker or the company's first name in its title. |
 | `graph_company` says "Not in the graph" | Run `bash run.sh graph` after a load, or the ticker is not in a saved Nifty list or the 60 US companies. |
 | The load seems stuck | It is one long transaction. Check that no second loader is running (`docker ps`); a second waits behind the first. |
 | Load runs out of memory | The load rebuilds millions of rows; give Docker or WSL more memory, or narrow the collected date range. |
@@ -527,8 +535,9 @@ if any check fails.
 - **Nothing here is advice.** Scores, backtests and peer lists are descriptive. A backtest is not performance.
 
 Known gaps (see [ROADMAP.md](ROADMAP.md)): NSE publication times are assumed; corporate actions exist only for the
-symbols collected from Yahoo and are not reconciled with a second source (NSE and Yahoo closes agreed within 0.5% on 725,385
-of 828,064 compared days, and the cross-source test still reports fail); index membership is the current list only, so
+symbols collected from Yahoo and are not reconciled with a second source (the cross-source test once compared raw NSE closes with
+split-adjusted Yahoo closes and failed on split days; it now compares split-adjusted NSE closes, and reports the raw agreement
+alongside. Dividend and rights-issue adjustments are still not compared); index membership is the current list only, so
 history carries survivorship; one company can appear as two instruments when its ISIN changed; SEC facts exist only for
 the companies collected; no supply-chain data and one sector per company until you add sourced rows; futures and options
 and funds are saved-day snapshots and are outside the original project scope.

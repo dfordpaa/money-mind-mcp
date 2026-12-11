@@ -493,9 +493,19 @@ def data_coverage() -> dict[str, Any]:
 
 
 def _ts(as_of: str) -> str:
-    """A date-only as_of means the end of that UTC day; a full timestamp is used as given."""
+    """A date-only as_of means the end of that UTC day; a full ISO timestamp is used as given.
+    Refuses anything else with a plain message instead of passing it to the database (E-09)."""
     a = as_of.strip()
-    return f"{a} 23:59:59.999999+00" if len(a) == 10 else a
+    try:
+        if len(a) == 10:
+            date.fromisoformat(a)
+            return f"{a} 23:59:59.999999+00"
+        if datetime.fromisoformat(a).tzinfo is None:
+            raise ValueError("no timezone")
+    except ValueError:
+        raise ValueError("as_of must be YYYY-MM-DD or an ISO timestamp with a timezone, "
+                         "such as 2026-12-08T12:00:00+00:00") from None
+    return a
 
 
 @mcp.tool()
@@ -514,20 +524,46 @@ def pit_resolve(query: str, as_of: str = "") -> dict[str, Any]:
         "No instrument matches that ticker, ISIN or CIK for that date.")
 
 
+def _ticker_instruments(c: Any, symbol: str) -> tuple[list[int], list[int]]:
+    """Instruments for a ticker with saved closes, as (used, not_used). A split can change an ISIN, so one company can be
+    two ISIN instruments in a row (H-4): all of those are used. An instrument known only by its symbol in an old price
+    file (key 'SYM:...') is set aside when an ISIN instrument exists, so it is never stitched in silently."""
+    rows = c.execute(
+        "SELECT tk.instrument_id, i.instrument_key, count(*) AS n FROM pit.instrument_ticker tk JOIN pit.instrument i "
+        "USING (instrument_id) JOIN pit.observation o ON o.instrument_id = tk.instrument_id "
+        "AND o.field IN ('close', 'yahoo_close') WHERE tk.ticker = upper(%s) GROUP BY 1, 2 ORDER BY n DESC", (symbol,)).fetchall()
+    keyed = [r["instrument_id"] for r in rows if not r["instrument_key"].startswith("SYM:")]
+    used = keyed or [r["instrument_id"] for r in rows]
+    return used, [r["instrument_id"] for r in rows if r["instrument_id"] not in used]
+
+
+def _note_instruments(out: dict[str, Any], used: list[int], unused: list[int]) -> None:
+    """Say which instruments an answer read and which symbol-only ones it set aside."""
+    out["instruments_used"] = used
+    if unused:
+        out["symbol_only_instruments_not_used"] = unused
+
+
 @mcp.tool()
 def pit_quote(symbol: str, as_of: str) -> dict[str, Any]:
     """Latest open, high, low, close and volume for a ticker that were KNOWABLE at as_of. A date-only as_of
     is the end of that UTC day; a timestamp such as 2026-12-08T12:00:00+00:00 is used as given. Each row shows
     when the value became knowable and on what basis (an assumption for NSE files). Raw, not adjusted."""
-    return _answer(
-        "WITH inst AS (SELECT DISTINCT instrument_id FROM pit.instrument_ticker WHERE ticker = upper(%s)) "
-        "SELECT DISTINCT ON (i.instrument_id, o.field) i.instrument_id, o.field, o.value_num, o.unit, o.event_at, "
+    ts = _ts(as_of)
+    with _conn() as c:
+        ids, unused = _ticker_instruments(c, symbol)
+    hint = ("Nothing for that ticker was knowable at that time. The first knowable price for any ticker is the "
+            "earliest saved day after its next-midnight cut-off.")
+    if not ids:
+        return {"count": 0, "rows": [], "sources": {}, "caveat": CAVEAT, "hint": hint}
+    out = _answer(
+        "SELECT DISTINCT ON (o.field) o.instrument_id, o.field, o.value_num, o.unit, o.event_at, "
         "o.knowable_at, o.knowable_basis, o.bias_flag, sd.file AS file FROM pit.obs_as_of(%s::timestamptz) o "
-        "JOIN inst i USING (instrument_id) JOIN pit.source_document sd ON sd.content_hash = o.source_document_hash "
-        "WHERE o.field IN ('open','high','low','close','volume') "
-        "ORDER BY i.instrument_id, o.field, o.event_at DESC, o.knowable_at DESC", (symbol, _ts(as_of)),
-        "Nothing for that ticker was knowable at that time. The first knowable price for any ticker is the "
-        "earliest saved day after its next-midnight cut-off.")
+        "JOIN pit.source_document sd ON sd.content_hash = o.source_document_hash "
+        "WHERE o.instrument_id = ANY(%s) AND o.field IN ('open','high','low','close','volume') "
+        "ORDER BY o.field, o.event_at DESC, o.knowable_at DESC", (ts, ids), hint)
+    _note_instruments(out, ids, unused)
+    return out
 
 
 @mcp.tool()
@@ -575,25 +611,29 @@ def ca_list(symbol: str) -> dict[str, Any]:
     """Corporate actions (splits, bonuses, dividends, mergers, delistings) saved for a ticker. Empty today:
     no saved file carries them, so no price here is adjusted."""
     return _answer(
-        "SELECT ca.kind, ca.ex_date, ca.ratio_num, ca.ratio_den, ca.amount, ca.knowable_at FROM pit.corporate_action ca "
-        "JOIN pit.instrument_ticker tk USING (instrument_id) WHERE tk.ticker = upper(%s) ORDER BY ca.ex_date",
-        (symbol,), "No corporate actions are saved for that ticker (none are saved for any ticker).")
+        "SELECT ca.instrument_id, ca.kind, ca.ex_date, ca.ratio_num, ca.ratio_den, ca.amount, ca.knowable_at "
+        "FROM pit.corporate_action ca JOIN pit.instrument_ticker tk USING (instrument_id) "
+        "WHERE tk.ticker = upper(%s) ORDER BY ca.ex_date", (symbol,),
+        "No corporate actions are saved for that ticker.")
 
 
 @mcp.tool()
 def pit_adjusted_series(symbol: str, as_of: str) -> dict[str, Any]:
     """Close prices knowable at as_of, with a split/bonus adjustment computed by code from the corporate
     actions knowable at as_of. With no saved actions the series is raw and the answer says so."""
+    ts = _ts(as_of)
     with _conn() as c:
+        ids, unused = _ticker_instruments(c, symbol)
+        if not ids:
+            return {"count": 0, "rows": [], "actions_applied": 0, "caveat": CAVEAT,
+                    "hint": "No close was knowable for that ticker at that time."}
         bars = c.execute(
             "SELECT o.event_at::date AS d, o.value_num AS close FROM pit.obs_as_of(%s::timestamptz) o "
-            "WHERE o.field = 'close' AND o.instrument_id IN (SELECT instrument_id FROM pit.instrument_ticker "
-            "WHERE ticker = upper(%s)) ORDER BY o.event_at", (_ts(as_of), symbol)).fetchall()
+            "WHERE o.field = 'close' AND o.instrument_id = ANY(%s) ORDER BY o.event_at", (ts, ids)).fetchall()
         acts = c.execute(
             "SELECT ca.kind, ca.ex_date, ca.ratio_num, ca.ratio_den FROM pit.corporate_action ca "
-            "JOIN pit.instrument_ticker tk USING (instrument_id) WHERE tk.ticker = upper(%s) "
-            "AND ca.kind IN ('split','bonus') AND ca.knowable_at <= %s::timestamptz ORDER BY ca.ex_date",
-            (symbol, _ts(as_of))).fetchall()
+            "WHERE ca.instrument_id = ANY(%s) AND ca.kind IN ('split','bonus') AND ca.knowable_at <= %s::timestamptz "
+            "ORDER BY ca.ex_date", (ids, ts)).fetchall()
     rows = []
     for b in bars:
         f = Decimal(1)
@@ -603,6 +643,7 @@ def pit_adjusted_series(symbol: str, as_of: str) -> dict[str, Any]:
         rows.append({"date": b["d"].isoformat(), "raw_close": format(b["close"], "f"),
                      "factor": format(f, "f"), "adjusted_close": format((b["close"] * f).normalize(), "f")})
     out: dict[str, Any] = {"count": len(rows), "rows": rows, "actions_applied": len(acts), "caveat": CAVEAT}
+    _note_instruments(out, ids, unused)
     if not acts:
         out["warning"] = "No corporate actions are saved, so adjusted_close equals raw_close. Not a true adjusted series."
     if not rows:
@@ -664,7 +705,8 @@ def _instruments(c: Any, symbol: str) -> list[int]:
     return [r["instrument_id"] for r in rows]
 
 
-def _adjusted_bars(c: Any, ids: list[int], t: str, lookback_days: int = 460) -> dict[int, list[quant.Bar]]:
+def _adjusted_bars(c: Any, ids: list[int], t: str, lookback_days: int = 460,
+                   source: dict[int, str] | None = None) -> dict[int, list[quant.Bar]]:
     """Ascending (date, adjusted close, volume) per instrument, using only what was knowable at t. Splits known at t
     are applied by code: price factor = ratio_den / ratio_num for every split with ex_date after the bar."""
     px = c.execute(
@@ -684,6 +726,8 @@ def _adjusted_bars(c: Any, ids: list[int], t: str, lookback_days: int = 460) -> 
     for r in px:
         {"close": raw, "yahoo_close": yah, "volume": vols}[r["field"]][(r["instrument_id"], r["d"])] = float(r["value_num"])
     has_raw = {iid for iid, _ in raw}
+    if source is not None:      # which feed the bars came from; Yahoo bars carry no volume in this store
+        source.update({iid: ("nse" if iid in has_raw else "yahoo") for iid in {k[0] for k in list(raw) + list(yah)}})
     out: dict[int, list[quant.Bar]] = {}
     for (iid, d), cl in sorted(list(raw.items()) + [kv for kv in yah.items() if kv[0][0] not in has_raw]):
         f = 1.0
@@ -706,6 +750,21 @@ def _flags(c: Any, ids: list[int], t: str, days: int) -> dict[int, list[tuple[da
     return out
 
 
+def _coverage(c: Any, ids: list[int], t: str) -> dict[int, date]:
+    """First date a news item or filing for each instrument was knowable at t. A name with none has no entry."""
+    rows = c.execute("SELECT instrument_id, min(knowable_at)::date AS k FROM pit.document WHERE instrument_id = ANY(%s) "
+                     "AND knowable_at <= %s::timestamptz GROUP BY 1", (ids, t)).fetchall()
+    return {r["instrument_id"]: r["k"] for r in rows}
+
+
+def _event_block(ev: dict[str, float], first_doc: date | None) -> dict[str, Any]:
+    """Event load for output. adverse_severity is the severity-weighted sum that feeds the score; adverse_count is
+    the number of adverse flags. covered is false when no document for the name existed yet (not 'no bad news')."""
+    return {"adverse_severity": ev["adverse"], "favourable_severity": ev["favourable"],
+            "adverse_count": int(ev["adverse_count"]), "window_days": int(ev["window_days"]),
+            "first_document_knowable": first_doc.isoformat() if first_doc else None, "covered": first_doc is not None}
+
+
 @mcp.tool()
 def risk_snapshot(symbol: str, as_of: str) -> dict[str, Any]:
     """Deterministic downside-risk profile of a ticker as it stood at as_of: volatility, downside deviation, drawdown,
@@ -721,19 +780,22 @@ def risk_snapshot(symbol: str, as_of: str) -> dict[str, Any]:
 
 def _risk_core(c: Any, iid: int, label: str, as_of: str, t: str) -> dict[str, Any]:
     """Risk profile of one instrument at t. Takes an open connection; returns an error dict when bars are too few."""
-    bars = _adjusted_bars(c, [iid], t).get(iid, [])
+    src: dict[int, str] = {}
+    bars = _adjusted_bars(c, [iid], t, source=src).get(iid, [])
     m = quant.metrics(bars)
     if m is None:
         return {"error": f"Only {len(bars)} bars knowable at that time; 61 are needed.", "caveat": RISK_CAVEAT}
     fl = _flags(c, [iid], t, 90)
     ev = quant.event_load(fl.get(iid, []), bars[-1][0])
+    first_doc = _coverage(c, [iid], t).get(iid)
     docs = c.execute(
         "SELECT d.kind, d.knowable_at, d.title, d.url, array_agg(f.flag ORDER BY f.flag) AS flags FROM pit.document d "
         "JOIN pit.document_flag f USING (document_id) WHERE d.instrument_id = %s AND d.knowable_at <= %s::timestamptz "
         "AND d.knowable_at >= %s::timestamptz - interval '90 days' AND f.severity < 0 "
         "GROUP BY d.document_id ORDER BY d.knowable_at DESC LIMIT 10", (iid, t, t)).fetchall()
-    return {"symbol": label, "instrument_id": iid, "as_of": as_of, "metrics": m, "events_90d": ev,
-            "score": quant.score(m, ev["adverse"]),
+    return {"symbol": label, "instrument_id": iid, "as_of": as_of, "metrics": m, "price_source": src.get(iid),
+            "events_90d": _event_block(ev, first_doc),
+            "score": quant.score(m, ev["adverse"] if first_doc else None),
             "recent_adverse_documents": [{k: _plain(v) for k, v in d.items()} for d in docs],
             "note": "Prices are split-adjusted from saved corporate actions where they exist (see ca_list).",
             "caveat": RISK_CAVEAT}
@@ -755,6 +817,7 @@ def risk_rank(as_of: str, index_name: str = "nifty500", limit: int = 20, lowest:
         ids = [m["instrument_id"] for m in mem]
         bars = _adjusted_bars(c, ids, t)
         fl = _flags(c, ids, t, 90)
+        cov = _coverage(c, ids, t)
     rows = []
     for m in mem:
         b = bars.get(m["instrument_id"], [])
@@ -762,10 +825,11 @@ def risk_rank(as_of: str, index_name: str = "nifty500", limit: int = 20, lowest:
         if mt is None:
             continue
         ev = quant.event_load(fl.get(m["instrument_id"], []), b[-1][0])
-        s = quant.score(mt, ev["adverse"])
+        s = quant.score(mt, ev["adverse"] if m["instrument_id"] in cov else None)
         rows.append({"ticker": m["ticker"], "score": s["score"], "band": s["band"], "vol60": mt["vol60"],
                      "drawdown_now": mt["drawdown_now"], "cvar95_1d": mt["cvar95_1d"], "momentum_60": mt["momentum_60"],
-                     "adverse_events_90d": ev["adverse"], "last_date": mt["last_date"]})
+                     "adverse_count_90d": int(ev["adverse_count"]),
+                     "adverse_severity_90d": ev["adverse"], "events_used": s["events_used"], "last_date": mt["last_date"]})
     rows.sort(key=lambda r: r["score"], reverse=not lowest)
     return {"as_of": as_of, "index": index_name, "scored": len(rows), "of": len(mem), "rows": rows[:limit],
             "caveat": RISK_CAVEAT}
@@ -860,9 +924,12 @@ def news_search(query: str = "", symbol: str = "", as_of: str = "2100-01-01", li
         "SELECT d.knowable_at AS published_at, d.title, d.source, d.link_basis, d.url, "
         "coalesce((SELECT array_agg(f.flag ORDER BY f.flag) FROM pit.document_flag f WHERE f.document_id = d.document_id), '{}') AS flags "
         "FROM pit.document d WHERE d.kind = 'news' AND d.knowable_at <= %s::timestamptz "
-        "AND (%s = '' OR d.title ILIKE '%%' || %s || '%%') AND (%s = '' OR d.instrument_id IN "
-        "(SELECT instrument_id FROM pit.instrument_ticker WHERE ticker = upper(regexp_replace(%s, '\\.NS$', '')))) "
-        "ORDER BY d.knowable_at DESC LIMIT %s", (_ts(as_of), query, query, symbol, symbol, limit),
+        "AND (%s = '' OR d.title ILIKE '%%' || %s || '%%') AND (%s = '' OR (d.instrument_id IN "
+        "(SELECT instrument_id FROM pit.instrument_ticker WHERE ticker = upper(regexp_replace(%s, '\\.NS$', ''))) "
+        "AND (d.link_basis NOT LIKE 'search_query:%%' OR d.title ILIKE '%%' || regexp_replace(%s, '\\.NS$', '') || '%%' "
+        "OR d.title ILIKE '%%' || (SELECT split_part(iss.legal_name, ' ', 1) FROM pit.instrument i JOIN pit.issuer iss "
+        "USING (issuer_id) WHERE i.instrument_id = d.instrument_id) || '%%'))) "
+        "ORDER BY d.knowable_at DESC LIMIT %s", (_ts(as_of), query, query, symbol, symbol, symbol, limit),
         "No saved headline matches. Run a news sweep (bash run.sh collect news) and reload.")
 
 
@@ -915,7 +982,8 @@ def _links(c: Any, nid: str) -> dict[str, list[dict[str, Any]]]:
 def graph_company(symbol: str, depth: int = 2) -> dict[str, Any]:
     """Where a company sits in the graph: its sectors, how many peers share each sector, and its suppliers and
     customers out to `depth` hops (1 to 3). Use NSE:SYMBOL or US:TICKER, or a bare ticker."""
-    depth = max(1, min(depth, 3))
+    if not 1 <= depth <= 3:
+        return {"error": "depth must be 1, 2 or 3.", "depth_given": depth}
     with _conn() as c:
         n = _node(c, symbol)
         if n is None:
@@ -987,7 +1055,8 @@ def _score_nodes(c: Any, items: list[dict[str, Any]], as_of: str, kind: str) -> 
         rows.append({"input": it["input"], "node_id": n["node_id"], "kind": kind, "sectors": _sectors(c, n["node_id"]),
                      "score": r["score"]["score"], "band": r["score"]["band"], "vol60": r["metrics"]["vol60"],
                      "drawdown_now": r["metrics"]["drawdown_now"], "cvar95_1d": r["metrics"]["cvar95_1d"],
-                     "adverse_flags_90d": r["events_90d"]["adverse"],
+                     "adverse_count_90d": r["events_90d"]["adverse_count"],
+                     "adverse_severity_90d": r["events_90d"]["adverse_severity"], "events_used": r["score"]["events_used"],
                      "latest_adverse": [d["title"] for d in r["recent_adverse_documents"][:3]]})
     return rows
 

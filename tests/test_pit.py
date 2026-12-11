@@ -100,11 +100,41 @@ check("risk_snapshot scores a US ticker", "score" in us and us["metrics"]["bars"
 in_ = server.risk_snapshot("RELIANCE", "2026-12-09")
 check("risk_snapshot scores an NSE ticker", "score" in in_ and 0 <= in_["score"]["score"] <= 100)
 
+# 7c. Fixes from the live MCP test of 2026-12-10 (D1 to D6). Each fails if its fix is removed.
+for bad_ts in ("not-a-date", "2026-13-45", "2026-12-08T12:00:00"):
+    try:
+        server._ts(bad_ts)
+        check(f"D4 as_of refused: {bad_ts}", False)
+    except ValueError as e:
+        check(f"D4 as_of refused: {bad_ts}", "as_of must be" in str(e))
+check("D4 date-only as_of is end of UTC day", server._ts("2026-12-09") == "2026-12-09 23:59:59.999999+00")
+check("D5 depth 9 is refused", "error" in server.graph_company("NSE:TATASTEEL", depth=9))
+check("D5 depth 0 is refused", "error" in server.graph_company("NSE:TATASTEEL", depth=0))
+check("D5 depth 3 is accepted", "error" not in server.graph_company("NSE:TATASTEEL", depth=3))
+ev = in_["events_90d"]
+check("D1 event block names severity and count apart", {"adverse_severity", "adverse_count", "covered"} <= set(ev) and "adverse" not in ev, str(ev))
+check("D3 risk_snapshot names its price source", in_["price_source"] == "nse" and us["price_source"] == "yahoo", f"{in_['price_source']} {us['price_source']}")
+old = server.risk_snapshot("RELIANCE", "2005-01-01")
+check("D3 no documents yet: events left out, not scored as zero",
+      old["events_90d"]["covered"] is False and old["score"]["events_used"] is False and "events" not in old["score"]["components"], str(old.get("events_90d")))
+check("D3 covered name keeps the events component", in_["events_90d"]["covered"] and in_["score"]["events_used"])
+q = server.pit_quote("TATASTEEL", "2022-06-15")
+check("D6 pit_quote reads ISIN instruments only and names the symbol-only one",
+      q["rows"] and all(x["instrument_id"] in q["instruments_used"] for x in q["rows"]) and q.get("symbol_only_instruments_not_used"), str(q.get("instruments_used")))
+adj = server.pit_adjusted_series("TATASTEEL", "2026-12-09")
+check("D6 adjusted series has no stray symbol-only 2010 row", adj["count"] > 0 and adj["rows"][0]["date"] >= "2018-01-01", adj["rows"][0]["date"])
+pre = [r for r in adj["rows"] if r["date"] < "2022-07-28"]
+check("D6 adjusted series still stitches across the ISIN change and adjusts the split", len(pre) > 1000 and all(r["factor"] == "0.1" for r in pre), f"{len(pre)} rows before the split")
+news = server.news_search(symbol="RELIANCE.NS", limit=30)["rows"]
+check("D2 news for RELIANCE.NS mentions the company or ticker",
+      news and all("reliance" in n["title"].lower() or "ril" in n["title"].lower() for n in news), str([n["title"] for n in news if "reliance" not in n["title"].lower()][:3]))
+
 # 8. The admission report says what still fails.
 rep = {(x["test"], x["dataset"]): x["status"] for x in server.admission_report()["rows"]}
 check("admission: licence fails until permission is recorded", rep.get(("licence", "all_sources")) == "fail")
 check("admission: corporate actions are partial at best (unofficial, collected symbols only)", rep.get(("corporate_actions", "all")) in ("fail", "partial"))
 check("admission: NSE timestamps still fail (publication time unknown)", rep.get(("timestamp", "nse_prices")) == "fail")
+check("D7 cross_source detail compares split-adjusted NSE closes", "split-adjusted" in next(x["detail"] for x in server.admission_report()["rows"] if x["test"] == "cross_source"))
 check("admission: membership is partial or fail, never pass", rep.get(("membership", "indices")) in ("fail", "partial"))
 
 print(f"\n{len(failures)} failed" if failures else "\nall passed")
